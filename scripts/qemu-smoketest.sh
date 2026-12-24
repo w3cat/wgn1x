@@ -31,6 +31,8 @@ cleanup() {
     [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null
     ip link del wg-hub 2>/dev/null
     ip route del 192.168.100.0/24 dev wg-hub 2>/dev/null
+    # keep serial logs for CI artifact upload / post-mortem
+    cp -f "$WORK/serial.log" "$WORK/cli-serial.log" out/ 2>/dev/null
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -166,7 +168,7 @@ qemu-system-x86_64 -m 512 $KVM -nographic \
 QEMU_PID=$!
 
 STEP "booting LAN client VM (socket peer of the appliance)"
-qemu-system-x86_64 -m 512 $KVM -nographic \
+qemu-system-x86_64 -m 1024 $KVM -nographic \
     -cdrom "$ISO" -boot d \
     -netdev socket,id=n0,connect=127.0.0.1:12345 \
     -device virtio-net-pci,netdev=n0 \
@@ -294,8 +296,17 @@ for _ in $(seq 1 40); do
     ping -c1 -W2 192.168.100.2 >/dev/null 2>&1 && { UP=yes; break; }
     sleep 3
 done
-[ "$UP" = yes ] && PASSN "host reaches LAN client via tunnel (forward+masq e2e)" \
-                 || FAILN "host cannot reach LAN client via tunnel"
+if [ "$UP" = yes ]; then
+    PASSN "host reaches LAN client via tunnel (forward+masq e2e)"
+else
+    FAILN "host cannot reach LAN client via tunnel"
+    echo "  --- diagnostics: client serial tail ---"
+    tail -25 "$WORK/cli-serial.log" 2>/dev/null | sed 's/^/    /'
+    echo "  --- diagnostics: appliance ARP table (eth1) ---"
+    $SSH "ip neigh show dev eth1" 2>/dev/null | sed 's/^/    /'
+    echo "  --- diagnostics: client alive via appliance ssh? ---"
+    $SSH "ping -c1 -W2 192.168.100.2 | tail -1" 2>/dev/null | sed 's/^/    /'
+fi
 
 STEP "nft: masquerade source-IP check (tcpdump on the LAN client)"
 ( $SSHCLI "timeout 12 tcpdump -n -i eth0 -c 1 icmp" > "$WORK/td.txt" 2>&1 ) &
