@@ -120,6 +120,16 @@ else
     udhcpc -i "$IFACE" -n -q || log "WARN: DHCP failed"
 fi
 
+# ---- optional secondary interface (e.g. a dedicated LAN port) --------------
+if [ -n "${LAN_IFACE:-}" ]; then
+    ip link set "$LAN_IFACE" up
+    if [ -n "${LAN_ADDRESS:-}" ] && ip addr add "$LAN_ADDRESS" dev "$LAN_IFACE" 2>/dev/null; then
+        log "lan interface: $LAN_IFACE $LAN_ADDRESS"
+    else
+        log "WARN: could not configure $LAN_IFACE"
+    fi
+fi
+
 # ---- sysctl (before nft/wg) ----------------------------------------------
 for f in $(ls /etc/sysctl.d/*.conf 2>/dev/null | sort); do
     sysctl -p "$f" >/dev/null 2>&1 || log "WARN: sysctl errors in $f"

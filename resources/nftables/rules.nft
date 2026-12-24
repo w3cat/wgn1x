@@ -1,16 +1,20 @@
 #!/usr/sbin/nft -f
 # wgn1x — NAT + forwarding only (LAN is trusted; no firewall policy here)
 # table name must stay "inet wg" — reload replaces this table atomically
+#
+# egress side is matched with `oifname != "wg0"` instead of a hardcoded
+# interface name, so the same ruleset works on any port layout
+# (single-NIC box: wg0 -> eth0; two-NIC box: wg0 -> eth1, etc.)
 
 table inet wg {
     chain forward {
         type filter hook forward priority 0; policy accept;
 
         # tunnel -> LAN
-        iifname "wg0" oifname "eth0" accept
+        iifname "wg0" oifname != "wg0" accept
 
         # LAN replies back into the tunnel
-        iifname "eth0" oifname "wg0" ct state established,related accept
+        iifname != "wg0" oifname "wg0" ct state established,related accept
     }
 
     chain postrouting {
@@ -19,6 +23,6 @@ table inet wg {
         # masquerade tunnel sources as the box's LAN address.
         # the main router has no route back to 10.10.0.0/24, so replies
         # must come back here as a LAN-local address.
-        iifname "wg0" oifname "eth0" masquerade
+        iifname "wg0" oifname != "wg0" masquerade
     }
 }
