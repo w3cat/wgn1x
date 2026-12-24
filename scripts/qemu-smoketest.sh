@@ -3,8 +3,10 @@
 # wgn1x QEMU smoke test
 #
 # boots the built ISO twice inside QEMU:
-#   appliance VM : eth0 = slirp WAN (hostfwd ssh), eth1 = socket LAN (:12345)
-#   client VM    : eth0 = the other end of the socket LAN (a real LAN host)
+#   appliance VM : eth0 = slirp WAN (hostfwd ssh), eth1 = tap0 on br-lan
+#   client VM    : eth0 = tap1 on br-lan (a real LAN host), eth1 = slirp diag
+# the LAN between them is a real kernel bridge+tap pair: deterministic
+# carrier from t0, no QEMU socket listen/connect lifecycle races.
 #
 # and asserts the three pillars with REAL traffic, not just config checks:
 #   wg   : handshake with the runner hub + iperf3 through the tunnel
@@ -31,6 +33,9 @@ cleanup() {
     [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null
     ip link del wg-hub 2>/dev/null
     ip route del 192.168.100.0/24 dev wg-hub 2>/dev/null
+    ip tuntap del dev tap1 mode tap 2>/dev/null
+    ip tuntap del dev tap0 mode tap 2>/dev/null
+    ip link del br-lan 2>/dev/null
     # keep serial logs for CI artifact upload / post-mortem
     cp -f "$WORK/serial.log" "$WORK/cli-serial.log" out/ 2>/dev/null
     rm -rf "$WORK"
@@ -56,6 +61,8 @@ HUB_PRIV=$(wg genkey); HUB_PUB=$(printf '%s' "$HUB_PRIV" | wg pubkey)
 ssh-keygen -t ed25519 -f "$WORK/id_ed25519" -N '' -q
 
 # ssh config: 'ap' = appliance (hostfwd), 'cli' = LAN client (via jump)
+# 'clidiag' = same client but through its private slirp diag channel (:2223),
+# reachable even when the LAN path is broken — used for post-mortem only.
 cat > "$WORK/ssh.cfg" <<EOF
 Host ap
     HostName 127.0.0.1
@@ -73,9 +80,18 @@ Host cli
     StrictHostKeyChecking no
     UserKnownHostsFile /dev/null
     ConnectTimeout 5
+Host clidiag
+    HostName 127.0.0.1
+    Port 2223
+    User root
+    IdentityFile $WORK/id_ed25519
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    ConnectTimeout 5
 EOF
 SSH="ssh -F $WORK/ssh.cfg ap"
 SSHCLI="ssh -F $WORK/ssh.cfg cli"
+SSHDIAG="ssh -F $WORK/ssh.cfg clidiag"
 
 # ------------------------------------------------------ appliance disk -----
 STEP "preparing appliance data disk (label wgdata)"
@@ -115,6 +131,8 @@ ADDRESS=192.168.100.2/24
 GATEWAY=192.168.100.1
 DNS=192.168.100.1
 DHCP_FALLBACK=no
+LAN_IFACE=eth1
+LAN_ADDRESS=10.0.2.15/24
 NTP=
 EOF
 cat > "$WORK/cli/etc/wireguard/wg0.conf" <<EOF
@@ -153,49 +171,75 @@ else
 fi
 [ "$HUB_OK" = yes ] || WG_TESTS=no
 
+# ------------------------------------------------- LAN transport -----------
+# prefer a real bridge+tap L2: deterministic carrier from t0, no QEMU socket
+# listen/connect lifecycle races. fall back to socket netdev only when the
+# host has no /dev/net/tun (e.g. some sandboxes); CI runners always have it.
+if ip tuntap add dev tap0 mode tap 2>/dev/null \
+   && ip tuntap add dev tap1 mode tap 2>/dev/null; then
+    LAN_TRANSPORT=tap
+    ip link add br-lan type bridge 2>/dev/null || { echo "error: cannot create br-lan"; exit 1; }
+    ip link set tap0 master br-lan
+    ip link set tap1 master br-lan
+    ip link set br-lan up
+    ip link set tap0 up
+    ip link set tap1 up
+    echo "  LAN transport: tap+bridge (deterministic)"
+else
+    LAN_TRANSPORT=socket
+    echo "  WARN: /dev/net/tun unavailable — falling back to socket LAN"
+fi
+if [ "$LAN_TRANSPORT" = tap ]; then
+    AP_LAN_NETDEV=(-netdev tap,id=n1,ifname=tap0,script=no,downscript=no -device virtio-net-pci,netdev=n1)
+    CLI_LAN_NETDEV=(-netdev tap,id=n0,ifname=tap1,script=no,downscript=no)
+else
+    AP_LAN_NETDEV=(-netdev socket,id=n1,listen=127.0.0.1:12345 -device virtio-net-pci,netdev=n1)
+    CLI_LAN_NETDEV=(-netdev socket,id=n0,connect=127.0.0.1:12345)
+fi
+
 # ---------------------------------------------------------------- boot -----
-STEP "booting appliance ISO (eth1 = socket LAN, listening on :12345)"
+STEP "booting appliance ISO (eth1 = LAN via $LAN_TRANSPORT)"
 KVM=""
 [ -w /dev/kvm ] && KVM="-enable-kvm -cpu host"
 qemu-system-x86_64 -m 512 $KVM -nographic \
     -cdrom "$ISO" -boot d \
     -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 \
     -device virtio-net-pci,netdev=n0 \
-    -netdev socket,id=n1,listen=127.0.0.1:12345 \
-    -device virtio-net-pci,netdev=n1 \
+    "${AP_LAN_NETDEV[@]}" \
     -drive file="$WORK/ap.img",format=raw,if=virtio \
     > "$WORK/serial.log" 2>&1 &
 QEMU_PID=$!
 
-STEP "booting LAN client VM (socket peer of the appliance)"
-qemu-system-x86_64 -m 1024 $KVM -nographic \
-    -cdrom "$ISO" -boot d \
-    -netdev socket,id=n0,connect=127.0.0.1:12345 \
-    -device virtio-net-pci,netdev=n0 \
-    -drive file="$WORK/cli.img",format=raw,if=virtio \
-    > "$WORK/cli-serial.log" 2>&1 &
-CLI_PID=$!
+STEP "booting LAN client VM (LAN via $LAN_TRANSPORT, plus slirp diag channel)"
+start_client() {
+    qemu-system-x86_64 -m 1024 $KVM -nographic \
+        -cdrom "$ISO" -boot d \
+        "${CLI_LAN_NETDEV[@]}" -device virtio-net-pci,netdev=n0 \
+        -netdev user,id=u0,hostfwd=tcp:127.0.0.1:2223-:22 \
+        -device virtio-net-pci,netdev=u0 \
+        -drive file="$WORK/cli.img",format=raw,if=virtio \
+        > "$WORK/cli-serial.log" 2>&1 &
+    CLI_PID=$!
+}
+start_client
 
-DEADLINE=$(( $(date +%s) + 420 ))
-while ! grep -q 'boot complete' "$WORK/serial.log" 2>/dev/null; do
-    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
-        echo "error: appliance QEMU exited early"; tail -30 "$WORK/serial.log"; exit 1
-    fi
-    [ "$(date +%s)" -gt "$DEADLINE" ] && { \
-        echo "error: appliance boot timeout"; tail -30 "$WORK/serial.log"; exit 1; }
-    sleep 2
-done
+wait_boot() { # $1 = serial log, $2 = label, $3 = qemu pid
+    local dl=$(( $(date +%s) + 420 ))
+    while ! grep -q 'boot complete' "$1" 2>/dev/null; do
+        if ! kill -0 "$3" 2>/dev/null; then
+            echo "error: $2 QEMU exited early"; tail -30 "$1"; exit 1
+        fi
+        [ "$(date +%s)" -gt "$dl" ] && { \
+            echo "error: $2 boot timeout"; tail -30 "$1"; exit 1; }
+        sleep 2
+    done
+}
+
+wait_boot "$WORK/serial.log" "appliance" "$QEMU_PID"
 echo "  appliance serial marker reached"
 
 STEP "waiting for LAN client boot"
-while ! grep -q 'boot complete' "$WORK/cli-serial.log" 2>/dev/null; do
-    if ! kill -0 "$CLI_PID" 2>/dev/null; then
-        echo "error: client QEMU exited early"; tail -30 "$WORK/cli-serial.log"; exit 1
-    fi
-    [ "$(date +%s)" -gt "$DEADLINE" ] && { \
-        echo "error: client boot timeout"; tail -30 "$WORK/cli-serial.log"; exit 1; }
-    sleep 2
-done
+wait_boot "$WORK/cli-serial.log" "client" "$CLI_PID"
 echo "  client serial marker reached"
 
 # ------------------------------------------------------------- asserts -----
@@ -290,52 +334,111 @@ else
 fi
 
 # --- nft pillar: forwarding + masquerade with real traffic -----------------
-STEP "nft: LAN client reachable through tunnel+forward+masquerade"
-UP=no
-for _ in $(seq 1 40); do
-    ping -c1 -W2 192.168.100.2 >/dev/null 2>&1 && { UP=yes; break; }
-    sleep 3
-done
-if [ "$UP" = yes ]; then
-    PASSN "host reaches LAN client via tunnel (forward+masq e2e)"
-else
-    FAILN "host cannot reach LAN client via tunnel"
+diag_lan() { # deep post-mortem on both ends, safe even when LAN is dead
+    echo "  --- diagnostics: appliance eth1 state ---"
+    $SSH "ip -br addr show eth1; ip link show eth1 | head -1; \
+          ethtool eth1 2>/dev/null | grep -i 'link detected'; ip neigh show dev eth1" \
+        2>/dev/null | sed 's/^/    /'
+    echo "  --- diagnostics: client via diag channel (slirp 2223) ---"
+    $SSHDIAG "ip -br addr; ip link show eth0 | head -1; \
+              ethtool eth0 2>/dev/null | grep -i 'link detected'; \
+              ip neigh show dev eth0" 2>/dev/null | sed 's/^/    /'
+    echo "  --- diagnostics: ARP capture while appliance pings client ---"
+    ( $SSHDIAG "timeout 6 tcpdump -ni eth0 -c 4 arp or icmp" 2>&1 | sed 's/^/    cli| /' ) &
+    CDUMP=$!
+    $SSH "ping -c2 -W2 192.168.100.2; \
+          timeout 6 tcpdump -ni eth1 -c 4 arp or icmp" 2>&1 | sed 's/^/    ap| /'
+    wait $CDUMP 2>/dev/null
     echo "  --- diagnostics: client serial tail ---"
     tail -25 "$WORK/cli-serial.log" 2>/dev/null | sed 's/^/    /'
-    echo "  --- diagnostics: appliance ARP table (eth1) ---"
-    $SSH "ip neigh show dev eth1" 2>/dev/null | sed 's/^/    /'
-    echo "  --- diagnostics: client alive via appliance ssh? ---"
-    $SSH "ping -c1 -W2 192.168.100.2 | tail -1" 2>/dev/null | sed 's/^/    /'
+}
+
+# L2 health first: appliance->client ping is hub-independent, so a dead link
+# is distinguishable from a missing host tunnel (and self-heal can act on it)
+STEP "nft: LAN L2 path up (appliance -> client)"
+L2_UP=no
+for _ in $(seq 1 12); do
+    $SSH "ping -c1 -W2 192.168.100.2" >/dev/null 2>&1 && { L2_UP=yes; break; }
+    sleep 3
+done
+RETRIED=no
+if [ "$L2_UP" != yes ]; then
+    # transport-level race insurance: restart the client VM once, re-probe
+    echo "  WARN: LAN L2 path dead after first boot — restarting client VM once"
+    diag_lan
+    kill "$CLI_PID" 2>/dev/null; wait "$CLI_PID" 2>/dev/null
+    start_client
+    wait_boot "$WORK/cli-serial.log" "client(restart)" "$CLI_PID"
+    RETRIED=yes
+    for _ in $(seq 1 12); do
+        $SSH "ping -c1 -W2 192.168.100.2" >/dev/null 2>&1 && { L2_UP=yes; break; }
+        sleep 3
+    done
+fi
+if [ "$L2_UP" = yes ]; then
+    [ "$RETRIED" = yes ] && echo "  NOTE: LAN path recovered after client restart" \
+        && cp -f "$WORK/cli-serial.log" out/cli-serial-restart-context.log 2>/dev/null
+    PASSN "LAN L2 path up (appliance->client)"
+else
+    FAILN "LAN L2 path dead (appliance->client)"
+    diag_lan
+fi
+
+STEP "nft: host reaches LAN client through tunnel (forward+masq e2e)"
+if [ "$WG_TESTS" = yes ]; then
+    UP=no
+    for _ in $(seq 1 40); do
+        ping -c1 -W2 192.168.100.2 >/dev/null 2>&1 && { UP=yes; break; }
+        sleep 3
+    done
+    [ "$UP" = yes ] && PASSN "host reaches LAN client via tunnel (forward+masq e2e)" || \
+        { FAILN "host cannot reach LAN client via tunnel"
+          echo "  --- diagnostics: client alive via appliance ssh? ---"
+          $SSH "ping -c1 -W2 192.168.100.2 | tail -1" 2>/dev/null | sed 's/^/    /'; }
+else
+    echo "  SKIP: wg assertions unavailable on this host"
 fi
 
 STEP "nft: masquerade source-IP check (tcpdump on the LAN client)"
-( $SSHCLI "timeout 12 tcpdump -n -i eth0 -c 1 icmp" > "$WORK/td.txt" 2>&1 ) &
-TDPID=$!
-sleep 1
-ping -c 2 -W 3 192.168.100.2 >/dev/null 2>&1
-wait $TDPID 2>/dev/null
-if grep -q '192.168.100.1 > 192.168.100.2' "$WORK/td.txt"; then
-    PASSN "tunnel source masqueraded as LAN IP (client sees 192.168.100.1)"
+if [ "$WG_TESTS" = yes ] && [ "$L2_UP" = yes ]; then
+    ( $SSHCLI "timeout 12 tcpdump -n -i eth0 -c 1 icmp" > "$WORK/td.txt" 2>&1 ) &
+    TDPID=$!
+    sleep 1
+    ping -c 2 -W 3 192.168.100.2 >/dev/null 2>&1
+    wait $TDPID 2>/dev/null
+    if grep -q '192.168.100.1 > 192.168.100.2' "$WORK/td.txt"; then
+        PASSN "tunnel source masqueraded as LAN IP (client sees 192.168.100.1)"
+    else
+        FAILN "masquerade source-IP check"
+        echo "  --- tcpdump output ---"
+        cat "$WORK/td.txt" 2>/dev/null | sed 's/^/    /'
+    fi
 else
-    FAILN "masquerade source-IP check"
-    echo "  --- tcpdump output ---"
-    cat "$WORK/td.txt" 2>/dev/null | sed 's/^/    /'
+    echo "  SKIP: needs host tunnel + L2"
 fi
 
 STEP "nft: end-to-end iperf3 host -> LAN client (through the appliance)"
-$SSHCLI "iperf3 -s -D" >/dev/null 2>&1
-sleep 1
-if iperf3 -c 192.168.100.2 -t 2 >/dev/null 2>&1; then
-    PASSN "iperf3 through appliance NAT ok"
+if [ "$WG_TESTS" = yes ] && [ "$L2_UP" = yes ]; then
+    $SSHCLI "iperf3 -s -D" >/dev/null 2>&1
+    sleep 1
+    if iperf3 -c 192.168.100.2 -t 2 >/dev/null 2>&1; then
+        PASSN "iperf3 through appliance NAT ok"
+    else
+        FAILN "iperf3 through appliance NAT"
+    fi
+    $SSHCLI "pkill iperf3" >/dev/null 2>&1
 else
-    FAILN "iperf3 through appliance NAT"
+    echo "  SKIP: needs host tunnel + L2"
 fi
-$SSHCLI "pkill iperf3" >/dev/null 2>&1
 
-assert "nft: conntrack shows masqueraded flow" \
-    $SSH "conntrack -L 2>/dev/null | grep -q 'src=192.168.100.1'"
-assert "nft: LAN client reaches the hub (reverse direction)" \
-    $SSHCLI "ping -c1 -W3 10.10.0.1"
+if [ "$WG_TESTS" = yes ]; then
+    assert "nft: conntrack shows masqueraded flow" \
+        $SSH "conntrack -L 2>/dev/null | grep -q 'src=192.168.100.1'"
+    assert "nft: LAN client reaches the hub (reverse direction)" \
+        $SSHCLI "ping -c1 -W3 10.10.0.1"
+else
+    echo "  SKIP: wg-dependent nft assertions unavailable on this host"
+fi
 
 # --- resilience: reboot restores everything --------------------------------
 STEP "reboot test: host key persistence + automatic wg recovery"
@@ -360,8 +463,13 @@ for _ in $(seq 1 20); do
     $SSH "wg show wg0 | grep -q 'latest handshake'" 2>/dev/null && { HS=yes; break; }
     sleep 3
 done
-[ "$HS" = yes ] && PASSN "wg handshake re-established after reboot" || \
+if [ "$WG_TESTS" != yes ]; then
+    echo "  SKIP: wg handshake re-establishment unavailable on this host"
+elif [ "$HS" = yes ]; then
+    PASSN "wg handshake re-established after reboot"
+else
     FAILN "wg handshake missing after reboot"
+fi
 
 assert "data disk mounted after reboot" \
     $SSH "grep -q ' /media/data ' /proc/mounts"
