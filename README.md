@@ -21,8 +21,49 @@ sudo ./build.sh
 
 ## CI
 
-push tag `v*` 或手动触发 workflow：构建 → QEMU 冒烟测试（RAM root、数据盘
-overlay、ip_forward、nft、WG handshake、iperf3 过隧道）→ Release。
+push tag `v*` 或手动触发 workflow：构建 → QEMU 冒烟测试（37 项断言）→ Release。
+
+三大支柱全部用**真实流量**验证：
+
+- **wg**：与 CI hub 握手 + iperf3 过隧道 + 重启后自动重握手
+- **nft**：LAN 客户端经隧道+转发+masquerade 全链路可达（tcpdump 在客户端侧
+  证明源 IP 已伪装、conntrack 有流、反向可达、端到端 iperf3）
+- **sshd**：密码认证被拒绝、主机密钥跨重启不变、SFTP 1MiB 上传/下载回环
+  sha256 一致
+
+另有 curl 专项（https://ipwho.is 回显公网 IP；从 GitHub API 解析 mihomo
+最新 release、下载 linux-amd64-v3 deb 并按 API digest 校验 sha256）和工具
+矩阵（socat 中继、nc、ethtool、fsck、DNS、wireguard 模块、wg-quick strip、
+crond），见 `scripts/qemu-smoketest.sh`。
+
+CI 拓扑：appliance VM + LAN client VM 通过内核 bridge+tap 互联，WG hub 跑在
+runner 上（QEMU socket netdev 存在"连接静默死亡"黑洞，已弃用）。
+
+## 镜像尺寸与内存模型
+
+ISO ≈ 98 MB，解包后 rootfs ≈ 106 MB，构成：
+
+| 部分 | 体积 | 说明 |
+|---|---|---|
+| 内核模块（lib/modules） | 72.5 MB | mkinitfs 白名单按**整棵子树**收录：drivers 44.5（全部虚拟/物理网卡、SCSI、block）、fs 12.3、net 11.9、crypto 0.8——代价是体积，收益是任意 PVE/VMware 虚拟网卡和存储控制器都能引导 |
+| /usr/lib | 23.6 MB | OpenSSL 5.9（curl/wg TLS）、glib 栈 ~7（qemu-guest-agent）、curl 依赖链 ~3.5（brotli/libunistring 等）、libnftables 0.8 等 |
+| vmlinuz | 14.7 MB | Alpine linux-lts 内核本体（ISO 内未压缩） |
+| 其余 bin/sbin/etc | ~6 MB | busybox、工具本体与配置 |
+| GRUB + xorriso 开销 | ~7 MB | BIOS+EFI 双引导 |
+
+**内存为什么"大"**：整个 rootfs 常驻 RAM（tmpfs），内存下限 ≈ **解包后的
+rootfs 大小（106 MB）**，而不是压缩 ISO 的 76 MB——xz 解包是一次性全量展开，
+没有按需加载。实测 512 MB VM（启动后）：used 33 MB（进程）+ shared 106 MB
+（rootfs）+ 内核保留 ~50 MB，available 316 MB。因此：
+
+- **最低 256 MB**：低于此 initramfs 解包阶段即 kernel panic
+  "deadlocked on memory"（CI 实测过）
+- **推荐 512 MB**：留出 tmpfs 写入（拉 24 MB 文件很平常）、页缓存与 iperf
+  峰值的空间
+
+想进一步瘦身：去掉 qemu-guest-agent（省 ~7 MB，但失去 PVE 优雅关机/IP 上报）、
+把模块白名单从子树收窄到显式模块列表（rootfs 可降到 ~60 MB，但牺牲引导兼容
+鲁棒性）、或自编内核（工程量大）。当前取舍：鲁棒性优先。
 
 ## 部署到 PVE
 

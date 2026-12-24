@@ -18,7 +18,7 @@ PVE Web UI → 本地存储 (`local`) → ISO Images → Upload，
 
 ```sh
 cd /var/lib/vz/template/iso
-wget https://github.com/<you>/wgn1x/releases/download/v1.0/wgn1x-v1.0-x86_64.iso
+wget https://github.com/<you>/wgn1x/releases/download/v0.1.0/wgn1x-20261224-x86_64.iso
 ```
 
 ---
@@ -33,7 +33,7 @@ Web UI 或命令行（`qm`），关键参数：
 | OS Type | Linux 6.x - 2.6 Kernel | |
 | 固件 | **SeaBIOS**（默认） | v1 不支持 UEFI |
 | CPU | **1~2 核, 类型 host** | host 透传 AES-NI/AVX2，WG 吞吐关键 |
-| 内存 | 512 MB | 实际占用 ~50 MB；**最低 256 MB**——低于此 initramfs 解包（~100 MB rootfs）会 kernel panic "deadlocked on memory" |
+| 内存 | 512 MB | 整个 rootfs（~106 MB）常驻 RAM tmpfs，实测启动后 used+shared ≈ 140 MB，available ≈ 316 MB。**最低 256 MB**——低于此 initramfs 解包阶段即 kernel panic "deadlocked on memory"。内存模型与镜像构成详见 README |
 | 硬盘 0 | **不需要系统盘** | 整个 OS 在 RAM |
 | 硬盘 1 | 1 GB virtio（同一存储） | 数据盘（配置/日志/密钥） |
 | 网卡 | virtio, 桥接 `vmbr0`（LAN 侧） | |
