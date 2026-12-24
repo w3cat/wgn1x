@@ -154,7 +154,15 @@ if [ "$WG_TESTS" = yes ]; then
         sleep 3
     done
     [ "$HS" = yes ] && { echo "  PASS: wg handshake established"; PASS=$((PASS + 1)); } || \
-        { echo "  FAIL: no wg handshake"; FAILURES=$((FAILURES + 1)); }
+        { echo "  FAIL: no wg handshake"
+          echo "  --- diagnostics: VM wg0 state ---"
+          $SSH "wg show wg0; echo ---; ip addr show wg0; echo ---; \
+                ip route get 10.10.0.1; echo ---; ip route show | head -5; \
+                echo ---; ping -c1 -W2 10.10.0.1; echo ---; \
+                ping -c1 -W2 10.0.2.2" 2>&1 | sed 's/^/    /' || true
+          echo "  --- diagnostics: hub state ---"
+          wg show wg-hub 2>&1 | sed 's/^/    /' || true
+          FAILURES=$((FAILURES + 1)); }
 else
     echo "  SKIP: wg assertions unavailable on this host"
 fi
