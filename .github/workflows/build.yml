@@ -21,7 +21,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             xorriso grub-pc-bin grub-efi-amd64-bin mtools \
             kmod e2fsprogs cpio xz-utils \
-            qemu-system-x86 wireguard-tools iproute2 openssh-client
+            qemu-system-x86 wireguard-tools iproute2 openssh-client iperf3
 
       - name: Build image
         run: sudo ./build.sh
