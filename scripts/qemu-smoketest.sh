@@ -71,19 +71,25 @@ mkfs.ext4 -L wgdata -d "$WORK/tree" -q "$WORK/data.img"
 
 # ------------------------------------------------------- WG hub on host ----
 WG_TESTS=yes
+HUB_OK=no
 STEP "starting WG hub on runner (10.10.0.1, udp/51820)"
 if ip link add wg-hub type wireguard 2>/dev/null; then
-    printf '%s' "$HUB_PRIV" > "$WORK/hub.key"
-    wg set wg-hub private-key "$WORK/hub.key" listen-port 51820 \
-        peer "$WG_PUB" allowed-ips 10.10.0.2/32
-    ip addr add 10.10.0.1/24 dev wg-hub
-    ip link set wg-hub up
-    iperf3 -s -B 10.10.0.1 >/dev/null 2>&1 &
-    IPERF_PID=$!
+    # private key fed via /dev/fd pipe: no key file on disk
+    # (some hardened runners deny root fopen of /tmp files)
+    if wg set wg-hub private-key <(printf '%s' "$HUB_PRIV") listen-port 51820 \
+           peer "$WG_PUB" allowed-ips 10.10.0.2/32 \
+       && ip addr add 10.10.0.1/24 dev wg-hub \
+       && ip link set wg-hub up; then
+        iperf3 -s -B 10.10.0.1 >/dev/null 2>&1 &
+        IPERF_PID=$!
+        HUB_OK=yes
+    else
+        echo "  WARN: wg hub setup failed on host — skipping wg assertions"
+    fi
 else
-    WG_TESTS=no
-    echo "  SKIP: host kernel lacks wireguard support (CI runners have it)"
+    echo "  SKIP: host kernel lacks wireguard support"
 fi
+[ "$HUB_OK" = yes ] || WG_TESTS=no
 
 # ---------------------------------------------------------------- boot -----
 STEP "booting $ISO in QEMU"
@@ -150,7 +156,7 @@ if [ "$WG_TESTS" = yes ]; then
     [ "$HS" = yes ] && { echo "  PASS: wg handshake established"; PASS=$((PASS + 1)); } || \
         { echo "  FAIL: no wg handshake"; FAILURES=$((FAILURES + 1)); }
 else
-    echo "  SKIP: host lacks wireguard"
+    echo "  SKIP: wg assertions unavailable on this host"
 fi
 
 STEP "iperf3 through tunnel (TCP, 2s)"
@@ -161,7 +167,7 @@ if [ "$WG_TESTS" = yes ]; then
         echo "  FAIL: iperf3 tunnel traffic"; FAILURES=$((FAILURES + 1))
     fi
 else
-    echo "  SKIP: host lacks wireguard"
+    echo "  SKIP: wg assertions unavailable on this host"
 fi
 
 echo
