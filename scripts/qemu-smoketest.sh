@@ -12,7 +12,13 @@
 #   wg   : handshake with the runner hub + iperf3 through the tunnel
 #   nft  : peer->LAN forwarding with masquerade, proven from the client side
 #          (tcpdump sees the box's LAN IP as source) + conntrack + e2e iperf
-#   sshd : password auth rejected, host key fingerprint persists across reboot
+#   sshd : password auth rejected, host key fingerprint persists across reboot,
+#          sftp upload/download roundtrip with sha256 comparison
+# plus a curl pillar:
+#   https://ipwho.is echo + latest mihomo linux-amd64-v3 deb fetched from
+#   GitHub and verified against the API's sha256 digest
+# plus a tool-coverage pass (socat relay, nc, ethtool, fsck, nslookup,
+# wireguard module, wg-quick strip, crond)
 # plus: reboot test (fresh handshake, data disk remounted, same host key)
 #
 set -uo pipefail
@@ -203,7 +209,7 @@ KVM=""
 [ -w /dev/kvm ] && KVM="-enable-kvm -cpu host"
 qemu-system-x86_64 -m 512 $KVM -nographic \
     -cdrom "$ISO" -boot d \
-    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:2224-:9901 \
     -device virtio-net-pci,netdev=n0 \
     "${AP_LAN_NETDEV[@]}" \
     -drive file="$WORK/ap.img",format=raw,if=virtio \
@@ -260,7 +266,7 @@ assert "data disk mounted" \
 assert "router tools absent (dnsmasq)" \
     $SSH "! command -v dnsmasq"
 assert "core tools present" \
-    $SSH "command -v iperf3 && command -v nft && command -v socat && command -v tcpdump && command -v conntrack && command -v ethtool && command -v wg"
+    $SSH "command -v iperf3 && command -v nft && command -v socat && command -v tcpdump && command -v conntrack && command -v ethtool && command -v wg && test -x /usr/lib/ssh/sftp-server"
 assert "ip_forward=1" \
     $SSH "test \$(sysctl -n net.ipv4.ip_forward) = 1"
 assert "rp_filter disabled" \
@@ -281,6 +287,125 @@ FP() { ssh-keyscan -p 2222 -T 5 127.0.0.1 2>/dev/null \
        | ssh-keygen -lf - 2>/dev/null | awk '{print $2}'; }
 F0=$(FP)
 [ -n "$F0" ] && PASSN "sshd host key fingerprint captured" || FAILN "sshd host key fingerprint captured"
+
+# --- sshd pillar: sftp upload/download roundtrip ---------------------------
+STEP "sshd: sftp file upload/download roundtrip (1 MiB random)"
+SFTP_OK=no
+head -c 1048576 /dev/urandom > "$WORK/sftp-up.bin"
+cat > "$WORK/sftp.cmd" <<EOF
+cd /tmp
+put $WORK/sftp-up.bin sftp-up.bin
+get sftp-up.bin $WORK/sftp-down.bin
+rm sftp-up.bin
+EOF
+if sftp -P 2222 -i "$WORK/id_ed25519" -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -b "$WORK/sftp.cmd" \
+        root@127.0.0.1 >/dev/null 2>&1 && [ -f "$WORK/sftp-down.bin" ]; then
+    UP=$(sha256sum "$WORK/sftp-up.bin" | awk '{print $1}')
+    DN=$(sha256sum "$WORK/sftp-down.bin" | awk '{print $1}')
+    [ -n "$UP" ] && [ "$UP" = "$DN" ] && SFTP_OK=yes
+fi
+[ "$SFTP_OK" = yes ] && PASSN "sftp upload+download sha256 identical" || \
+    FAILN "sftp upload/download broken"
+
+# --- curl pillar 1: real-world https GET (ip echo) --------------------------
+STEP "curl: https://ipwho.is echoes the box's public IP"
+CURL_IP=no
+if $SSH "curl -fsS --max-time 20 https://ipwho.is -o /tmp/ipwho.json" 2>/dev/null; then
+    if $SSH "grep -q '\"success\": *true' /tmp/ipwho.json && \
+             grep -q '\"ip\": *\"' /tmp/ipwho.json"; then
+        CURL_IP=yes
+        echo "  $($SSH "grep -o '\"ip\": *\"[^\"]*\"' /tmp/ipwho.json | head -1")"
+    fi
+fi
+[ "$CURL_IP" = yes ] && PASSN "ipwho.is https GET + JSON parse ok" || \
+    { FAILN "ipwho.is https GET failed"
+      $SSH "curl -sS --max-time 20 https://ipwho.is 2>&1 | tail -3" 2>/dev/null | sed 's/^/    /'; }
+
+# --- curl pillar 2: fetch mihomo latest amd64-v3 deb, verify sha256 ---------
+STEP "curl: download latest mihomo linux-amd64-v3 deb + sha256 verify"
+MIHOMO_OK=no
+cat > "$WORK/mihomo-check.sh" <<'EOF'
+set -eu
+# normalize: strip whitespace/newlines then split fields, one per line
+# (works for both pretty and compact GitHub API JSON)
+curl -fsSL --max-time 60 -H "Accept: application/vnd.github+json" \
+    https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
+    | tr -d ' \t\n' | tr ',' '\n' > /tmp/mihomo-rel.txt
+if [ ! -s /tmp/mihomo-rel.txt ] || \
+   ! grep -q '"browser_download_url"' /tmp/mihomo-rel.txt; then
+    echo "GitHub API response unusable (rate limit or proxy?)"
+    head -c 300 /tmp/mihomo-rel.txt 2>/dev/null
+    exit 1
+fi
+NAME=""; DIGEST=""; URL=""; IN=0
+while IFS= read -r line; do
+    case "$line" in
+        *'"name":"mihomo-linux-amd64-v3-'*'.deb"')
+            IN=1; NAME=$(printf '%s' "$line" | sed 's/.*"name":"//; s/".*//')
+            DIGEST=""; URL="";;
+        *'"digest":"sha256:'*)
+            [ "$IN" = 1 ] && [ -z "$DIGEST" ] && \
+                DIGEST=$(printf '%s' "$line" | sed 's/.*"digest":"sha256://; s/".*//');;
+        *'"browser_download_url":"'*'/MetaCubeX/mihomo/releases/download/'*)
+            [ "$IN" = 1 ] && [ -z "$URL" ] && \
+                URL=$(printf '%s' "$line" | sed 's/.*"browser_download_url":"//; s/".*//');;
+    esac
+    [ "$IN" = 1 ] && [ -n "$NAME" ] && [ -n "$DIGEST" ] && [ -n "$URL" ] && break
+done < /tmp/mihomo-rel.txt
+[ -n "$NAME" ] && [ -n "$DIGEST" ] && [ -n "$URL" ] || { echo "asset not found in release JSON"; exit 1; }
+echo "asset: $NAME"
+curl -fsSL --max-time 300 -o /tmp/mihomo.deb "$URL"
+echo "size: $(wc -c < /tmp/mihomo.deb) bytes"
+ACTUAL=$(sha256sum /tmp/mihomo.deb | awk '{print $1}')
+echo "expect: $DIGEST"
+echo "actual: $ACTUAL"
+[ "$ACTUAL" = "$DIGEST" ] || { echo "sha256 MISMATCH"; exit 1; }
+rm -f /tmp/mihomo.deb
+EOF
+if MOUT=$($SSH "sh -s" < "$WORK/mihomo-check.sh" 2>&1); then
+    MIHOMO_OK=yes
+    echo "$MOUT" | sed 's/^/    /'
+else
+    echo "$MOUT" | sed 's/^/    /'
+fi
+[ "$MIHOMO_OK" = yes ] && PASSN "mihomo latest deb downloaded + sha256 verified" || \
+    FAILN "mihomo download/sha256 verification"
+
+# --- tool coverage: every shipped tool gets a real exercise -----------------
+STEP "tools: socat TCP echo relay (host -> appliance :9901, hostfwd 2224)"
+SOCAT_OK=no
+$SSH "socat TCP-LISTEN:9901,fork,reuseaddr EXEC:/bin/cat" >/dev/null 2>&1 &
+SOC_SSH_PID=$!
+sleep 2
+TOKEN="socat-ping-$$"
+# /dev/tcp roundtrip in a child shell: a failed redirect must not kill us
+R=$(bash -c '
+    exec 3<>/dev/tcp/127.0.0.1/2224 || exit 1
+    printf "%s\n" "$1" >&3
+    read -r -t 5 line <&3 || exit 1
+    printf "%s" "$line"
+' _ "$TOKEN" 2>/dev/null)
+[ "$R" = "$TOKEN" ] && SOCAT_OK=yes
+kill "$SOC_SSH_PID" 2>/dev/null
+[ "$SOCAT_OK" = yes ] && PASSN "socat relay echoed through the box" || \
+    FAILN "socat relay broken (got: '$R')"
+
+assert "tools: nc client (grab dropbear banner via loopback)" \
+    $SSH "echo | nc -w 2 127.0.0.1 22 | grep -q SSH-2.0"
+assert "tools: ethtool link detected on eth0+eth1" \
+    $SSH "ethtool eth0 | grep -qi 'link detected: yes' && \
+          ethtool eth1 | grep -qi 'link detected: yes'"
+assert "tools: fsck.ext4 -n on the data disk (e2fsprogs)" \
+    $SSH "fsck.ext4 -n /dev/vda >/dev/null 2>&1"
+assert "tools: DNS resolution (busybox nslookup)" \
+    $SSH "nslookup ipwho.is 2>/dev/null | grep -q Address"
+assert "tools: wireguard kernel module loaded" \
+    $SSH "grep -q '^wireguard' /proc/modules"
+assert "tools: wg-quick strip parses wg0.conf" \
+    $SSH "wg-quick strip wg0 | grep -q PrivateKey"
+assert "tools: crond running" \
+    $SSH "pidof crond | grep -q '[0-9]'"
 
 # --- time pillar: Aliyun NTP sync + TLS proves the clock -------------------
 STEP "time sync via Aliyun NTP (drift < 5s)"

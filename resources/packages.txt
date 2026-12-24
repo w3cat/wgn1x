@@ -6,6 +6,7 @@ iperf3
 socat
 tcpdump
 dropbear
+openssh-sftp-server
 curl
 ca-certificates
 iproute2
