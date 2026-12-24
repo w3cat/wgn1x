@@ -1,0 +1,13 @@
+# module whitelist for mkinitfs (dependency closure resolved by mkinitfs)
+kernel/drivers/virtio
+kernel/drivers/net
+kernel/drivers/scsi
+kernel/drivers/block
+kernel/drivers/char
+kernel/drivers/md
+kernel/fs
+kernel/net
+kernel/crypto
+kernel/arch/x86/crypto
+kernel/lib
+kernel/mm

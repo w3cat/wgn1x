@@ -1,0 +1,166 @@
+#!/bin/sh
+# wgn1x rcS — boot sequence, strict order:
+#   mounts -> syslog -> data disk/overlay -> network -> sysctl -> nft -> wg -> sshd
+#
+# Fail-safe philosophy:
+#   - missing/broken data disk  -> boot with factory defaults (never block boot)
+#   - broken key material       -> skip that service, log loudly
+#   - broken rule syntax        -> refuse whole file, never apply partially
+
+export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+log() { echo "[wgn1x] $*"; logger -t wgn1x "$*" 2>/dev/null; }
+
+# ---- mounts ---------------------------------------------------------------
+mount -t proc none /proc 2>/dev/null
+mount -t sysfs none /sys 2>/dev/null
+mount -t devtmpfs none /dev 2>/dev/null || mdev -s
+mkdir -p /dev/pts /dev/shm
+mount -t devpts none /dev/pts 2>/dev/null
+mount -t tmpfs none /run 2>/dev/null
+mount -t tmpfs none /tmp 2>/dev/null
+mkdir -p /var/log /media/data /root/.ssh
+
+# kernel may still need explicit module loading (whitelisted set)
+for m in virtio_pci virtio_blk virtio_scsi virtio_net e1000 e1000e; do
+    modprobe "$m" 2>/dev/null
+done
+
+hostname -F /etc/hostname
+
+# syslog early so everything below is captured
+syslogd -O /var/log/messages -s 1024 -b 4
+klogd
+
+# ---- data disk ------------------------------------------------------------
+DW=5
+for p in $(cat /proc/cmdline); do
+    case "$p" in wgn1x.datawait=*) DW="${p#*=}" ;; esac
+done
+
+DEV=""
+i=0
+while [ "$i" -lt "$DW" ]; do
+    for d in /dev/vd[a-z] /dev/sd[a-z]; do
+        [ -b "$d" ] || continue
+        if blkid "$d" 2>/dev/null | grep -q 'LABEL="wgdata"'; then
+            DEV="$d"; break
+        fi
+    done
+    [ -n "$DEV" ] && break
+    sleep 1
+    i=$((i + 1))
+done
+
+DATA_OK=no
+if [ -n "$DEV" ] && mount -t ext4 "$DEV" /media/data 2>/dev/null; then
+    DATA_OK=yes
+    log "data disk mounted: $DEV"
+    mkdir -p /media/data/log
+
+    # merge overlay: data disk wins over factory defaults
+    for d in wireguard dropbear network nftables.d wgn1x; do
+        if [ -d "/media/data/etc/$d" ]; then
+            if [ -d "/etc/$d" ]; then
+                cp -a "/media/data/etc/$d/." "/etc/$d/"
+            else
+                cp -a "/media/data/etc/$d" "/etc/$d"
+            fi
+            log "overlay applied: /etc/$d"
+        fi
+    done
+    if [ -f /media/data/etc/sysctl.d/20-tuning.conf ]; then
+        cp -a /media/data/etc/sysctl.d/20-tuning.conf /etc/sysctl.d/20-tuning.conf
+        log "overlay applied: /etc/sysctl.d/20-tuning.conf"
+    fi
+
+    # ssh authorized keys
+    if [ -f /media/data/ssh/authorized_keys ]; then
+        cp -a /media/data/ssh/authorized_keys /root/.ssh/authorized_keys
+        chmod 600 /root/.ssh/authorized_keys
+        log "ssh authorized_keys installed"
+    fi
+else
+    log "WARN: no data disk (label wgdata) after ${DW}s — using factory defaults"
+fi
+
+# ---- network (must come before everything else that talks) ----------------
+. /etc/wgn1x/network.conf
+
+ip link set lo up
+ip link set "$IFACE" up
+
+if [ "$MODE" = "static" ]; then
+    if ip addr add "$ADDRESS" dev "$IFACE" 2>/dev/null; then
+        ip route add default via "$GATEWAY" 2>/dev/null || \
+            log "WARN: could not add default route via $GATEWAY"
+        echo "nameserver $DNS" > /etc/resolv.conf
+        log "static network: $ADDRESS gw $GATEWAY"
+    else
+        log "WARN: static address $ADDRESS failed"
+    fi
+    if [ "${DHCP_FALLBACK:-yes}" = "yes" ]; then
+        sleep 2
+        if ! ping -c 1 -W 2 "$GATEWAY" >/dev/null 2>&1; then
+            log "gateway $GATEWAY unreachable — falling back to DHCP"
+            ip addr flush dev "$IFACE" 2>/dev/null
+            udhcpc -i "$IFACE" -n -q || log "WARN: DHCP failed"
+        fi
+    fi
+else
+    udhcpc -i "$IFACE" -n -q || log "WARN: DHCP failed"
+fi
+
+# ---- sysctl (before nft/wg) ----------------------------------------------
+for f in $(ls /etc/sysctl.d/*.conf 2>/dev/null | sort); do
+    sysctl -p "$f" >/dev/null 2>&1 || log "WARN: sysctl errors in $f"
+done
+
+# ---- nft ------------------------------------------------------------------
+if [ -f /etc/nftables.d/rules.nft ]; then
+    if nft -f /etc/nftables.d/rules.nft; then
+        log "nft rules loaded"
+    else
+        log "ERROR: nft rules FAILED to load — ruleset unchanged"
+    fi
+fi
+
+# ---- wireguard ------------------------------------------------------------
+if [ -f /etc/wireguard/wg0.conf ]; then
+    if grep -q CHANGE-ME /etc/wireguard/wg0.conf; then
+        log "ERROR: wg0.conf still contains CHANGE-ME placeholders — wg NOT started"
+    else
+        if wg-quick up wg0; then
+            log "wireguard up"
+        else
+            log "ERROR: wg-quick failed"
+        fi
+    fi
+else
+    log "no wg0.conf — wireguard not started"
+fi
+
+# ---- dropbear -------------------------------------------------------------
+[ -f /etc/dropbear/dropbear_ed25519_host_key ] || \
+    dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1
+if [ "$DATA_OK" = "yes" ] && [ ! -f /media/data/etc/dropbear/dropbear_ed25519_host_key ]; then
+    mkdir -p /media/data/etc/dropbear
+    cp -a /etc/dropbear/. /media/data/etc/dropbear/
+fi
+dropbear -s
+log "dropbear started (key-only auth)"
+
+# ---- misc services --------------------------------------------------------
+if [ -n "${NTP:-}" ]; then
+    ntpd -n -p "$NTP" >/dev/null 2>&1 &
+    log "ntpd started ($NTP)"
+fi
+crond
+log "crond started"
+
+if [ -e /dev/virtio-ports/org.qemu.guest_agent.0 ]; then
+    qemu-ga --daemonize -p /dev/virtio-ports/org.qemu.guest_agent.0 2>/dev/null && \
+        log "qemu-guest-agent started"
+fi
+
+log "boot complete (data_disk=$DATA_OK)"

@@ -1,0 +1,6 @@
+wgn1x — minimal WireGuard gateway (RAM appliance)
+
+console is the trust boundary: root shell has no password.
+ssh: key-only auth (dropbear).
+configs live in /etc; persist them with `wgn1x persist`.
+run `wgn1x status` for an overview.

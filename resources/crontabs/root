@@ -1,0 +1,2 @@
+# periodic log flush to data disk (RAM appliance: RAM log is volatile)
+*/15 * * * * /usr/bin/wgn1x logsync

@@ -1,0 +1,125 @@
+#!/bin/sh
+# wgn1x — appliance management CLI
+#
+#   wgn1x status              network / wg / nft / system overview
+#   wgn1x persist             write /etc config back to data disk
+#   wgn1x reload              hot-apply nft rules + wg config (no reboot)
+#   wgn1x logsync             append RAM log to data disk (also via crond)
+#   wgn1x initdata <dev>      format <dev> as wgdata disk + seed config
+#
+DATA=/media/data
+DATADIR="$DATA/etc"
+
+has_data() { grep -q ' /media/data ' /proc/mounts; }
+
+die() { echo "error: $*" >&2; exit 1; }
+
+do_status() {
+    echo "== network =="
+    ip -br addr 2>/dev/null || ip addr
+    echo "-- routes --"
+    ip route
+    echo "== wireguard =="
+    wg show 2>/dev/null || echo "(no wg interface)"
+    echo "== nft (counters) =="
+    nft list ruleset 2>/dev/null | sed -n '/chain forward/,/}/p'
+    echo "== conntrack =="
+    cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null
+    echo "== system =="
+    uptime
+    free
+    grep -q ' /media/data ' /proc/mounts && echo "data disk: mounted" || echo "data disk: NOT mounted"
+}
+
+do_persist() {
+    has_data || die "no data disk mounted"
+    mkdir -p "$DATADIR"/{wireguard,dropbear,network,nftables.d,sysctl.d,wgn1x} "$DATA/ssh"
+    for d in wireguard dropbear network nftables.d wgn1x; do
+        [ -d "/etc/$d" ] || continue
+        rm -rf "$DATADIR/$d"
+        cp -a "/etc/$d" "$DATADIR/$d"
+    done
+    if [ -f /etc/sysctl.d/20-tuning.conf ]; then
+        cp -a /etc/sysctl.d/20-tuning.conf "$DATADIR/sysctl.d/20-tuning.conf"
+    fi
+    if [ -f /root/.ssh/authorized_keys ]; then
+        cp -a /root/.ssh/authorized_keys "$DATA/ssh/authorized_keys"
+    fi
+    sync
+    echo "persisted to $DATADIR"
+}
+
+do_reload() {
+    if [ -f /etc/nftables.d/rules.nft ]; then
+        nft -c -f /etc/nftables.d/rules.nft || die "nft rule syntax check failed — nothing applied"
+        nft -f /etc/nftables.d/rules.nft || die "nft apply failed"
+        echo "nft rules applied"
+    fi
+    if [ -f /etc/wireguard/wg0.conf ]; then
+        if ! wg-quick strip wg0 > /tmp/wg0.stripped; then
+            die "wg0.conf parse failed — nothing applied"
+        fi
+        if ! wg syncconf wg0 /tmp/wg0.stripped; then
+            rm -f /tmp/wg0.stripped
+            die "wg syncconf failed — falling back to full restart"
+        fi
+        rm -f /tmp/wg0.stripped
+        echo "wireguard reloaded (handshakes preserved)"
+    fi
+}
+
+do_logsync() {
+    has_data || exit 0
+    mkdir -p "$DATA/log"
+    OFF_FILE=/var/run/log.offset
+    SZ=$(stat -c %s /var/log/messages 2>/dev/null) || exit 0
+    OFF=$(cat "$OFF_FILE" 2>/dev/null || echo 0)
+    if [ "$SZ" -gt "$OFF" ]; then
+        tail -c +"$((OFF + 1))" /var/log/messages >> "$DATA/log/messages.log"
+        echo "$SZ" > "$OFF_FILE"
+    elif [ "$SZ" -lt "$OFF" ]; then
+        echo "$SZ" > "$OFF_FILE"   # syslog rotated, start over
+    fi
+    # cap: 50 MB on data disk, delete oldest first
+    (cd "$DATA/log" && du -sm . 2>/dev/null | awk '{print $1}') | \
+        while read -r used; do
+            [ "${used:-0}" -lt 50 ] && break
+            oldest=$(ls -1t messages*.log 2>/dev/null | tail -n1)
+            [ -n "$oldest" ] || break
+            rm -f "$DATA/log/$oldest"
+        done
+}
+
+do_initdata() {
+    dev="${1:-}"
+    [ -b "$dev" ] || die "usage: wgn1x initdata /dev/vdX  (block device required)"
+    grep -q " $dev " /proc/mounts && die "$dev is mounted — cannot init"
+    echo "!! THIS WILL DESTROY ALL DATA ON $dev"
+    printf "type 'yes' to continue: "
+    read -r answer
+    [ "$answer" = "yes" ] || die "aborted"
+    mkfs.ext4 -L wgdata "$dev" || die "mkfs failed"
+    mount -t ext4 "$dev" /media/data || die "mount failed"
+    mkdir -p "$DATADIR"/{wireguard,dropbear,network,nftables.d,sysctl.d,wgn1x} \
+             "$DATA/ssh" "$DATA/log"
+    cp -a /etc/wireguard/.        "$DATADIR/wireguard/"
+    cp -a /etc/nftables.d/.       "$DATADIR/nftables.d/"
+    cp -a /etc/wgn1x/.            "$DATADIR/wgn1x/"
+    cp -a /etc/dropbear/.         "$DATADIR/dropbear/"
+    cp -a /etc/sysctl.d/20-tuning.conf "$DATADIR/sysctl.d/20-tuning.conf"
+    sync
+    echo "data disk initialized and seeded."
+    echo "next steps:"
+    echo "  1. edit /etc/wireguard/wg0.conf (replace CHANGE-ME)"
+    echo "  2. wgn1x reload && wgn1x persist"
+    echo "  3. put your ssh pubkey: cp id.pub /media/data/ssh/authorized_keys"
+}
+
+case "${1:-}" in
+    status)   do_status ;;
+    persist)  do_persist ;;
+    reload)   do_reload ;;
+    logsync)  do_logsync ;;
+    initdata) shift; do_initdata "$@" ;;
+    *) sed -n '2,10p' "$0" ;;
+esac

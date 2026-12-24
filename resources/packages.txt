@@ -1,0 +1,18 @@
+# wgn1x runtime packages (installed into the rootfs at build time)
+alpine-base
+wireguard-tools
+nftables
+iperf3
+socat
+tcpdump
+dropbear
+curl
+ca-certificates
+iproute2
+ethtool
+conntrack-tools
+e2fsprogs
+kmod
+mkinitfs
+linux-lts
+qemu-guest-agent

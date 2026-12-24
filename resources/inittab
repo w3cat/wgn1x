@@ -1,0 +1,13 @@
+# wgn1x inittab (busybox init)
+# console is the trust boundary: root shell without password (see README)
+
+::sysinit:/etc/rcS
+
+# local consoles (VGA + PVE serial)
+tty1::respawn:/sbin/getty 38400 tty1
+ttyS0::respawn:/sbin/getty -L 115200 ttyS0 vt100
+
+# graceful shutdown: flush logs before reboot
+::ctrlaltdel:/usr/bin/wgn1x logsync ; /sbin/reboot
+
+::restart:/sbin/init
