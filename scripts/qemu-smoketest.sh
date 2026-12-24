@@ -162,6 +162,8 @@ if [ "$WG_TESTS" = yes ]; then
                 ping -c1 -W2 10.0.2.2" 2>&1 | sed 's/^/    /' || true
           echo "  --- diagnostics: hub state ---"
           wg show wg-hub 2>&1 | sed 's/^/    /' || true
+          echo "  --- diagnostics: VM boot serial tail ---"
+          tail -40 "$WORK/serial.log" 2>/dev/null | sed 's/^/    /' || true
           FAILURES=$((FAILURES + 1)); }
 else
     echo "  SKIP: wg assertions unavailable on this host"

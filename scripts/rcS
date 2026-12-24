@@ -17,6 +17,13 @@ mount -t sysfs none /sys 2>/dev/null
 mount -t devtmpfs none /dev 2>/dev/null || mdev -s
 mkdir -p /dev/pts /dev/shm
 mount -t devpts none /dev/pts 2>/dev/null
+# /dev/fd is required by wg-quick's process substitution
+# (wg setconf wg0 <(wg-quick strip wg0)); devtmpfs and minirootfs
+# do not provide it, so create the standard symlinks ourselves
+ln -sf /proc/self/fd /dev/fd
+ln -sf fd/0 /dev/stdin
+ln -sf fd/1 /dev/stdout
+ln -sf fd/2 /dev/stderr
 mount -t tmpfs none /run 2>/dev/null
 mount -t tmpfs none /tmp 2>/dev/null
 mkdir -p /var/log /media/data /root/.ssh
