@@ -97,7 +97,7 @@ MODE=dhcp
 DHCP_FALLBACK=yes
 LAN_IFACE=eth1
 LAN_ADDRESS=192.168.100.1/24
-NTP=
+NTP=ntp.aliyun.com
 EOF
 cp "$WORK/id_ed25519.pub" "$WORK/ap/ssh/authorized_keys"
 mkfs.ext4 -L wgdata -d "$WORK/ap" -q "$WORK/ap.img"
@@ -166,7 +166,7 @@ qemu-system-x86_64 -m 512 $KVM -nographic \
 QEMU_PID=$!
 
 STEP "booting LAN client VM (socket peer of the appliance)"
-qemu-system-x86_64 -m 256 $KVM -nographic \
+qemu-system-x86_64 -m 512 $KVM -nographic \
     -cdrom "$ISO" -boot d \
     -netdev socket,id=n0,connect=127.0.0.1:12345 \
     -device virtio-net-pci,netdev=n0 \
@@ -184,6 +184,17 @@ while ! grep -q 'boot complete' "$WORK/serial.log" 2>/dev/null; do
     sleep 2
 done
 echo "  appliance serial marker reached"
+
+STEP "waiting for LAN client boot"
+while ! grep -q 'boot complete' "$WORK/cli-serial.log" 2>/dev/null; do
+    if ! kill -0 "$CLI_PID" 2>/dev/null; then
+        echo "error: client QEMU exited early"; tail -30 "$WORK/cli-serial.log"; exit 1
+    fi
+    [ "$(date +%s)" -gt "$DEADLINE" ] && { \
+        echo "error: client boot timeout"; tail -30 "$WORK/cli-serial.log"; exit 1; }
+    sleep 2
+done
+echo "  client serial marker reached"
 
 # ------------------------------------------------------------- asserts -----
 STEP "ssh assertions (via hostfwd 2222->22)"
@@ -224,6 +235,22 @@ FP() { ssh-keyscan -p 2222 -T 5 127.0.0.1 2>/dev/null \
        | ssh-keygen -lf - 2>/dev/null | awk '{print $2}'; }
 F0=$(FP)
 [ -n "$F0" ] && PASSN "sshd host key fingerprint captured" || FAILN "sshd host key fingerprint captured"
+
+# --- time pillar: Aliyun NTP sync + TLS proves the clock -------------------
+STEP "time sync via Aliyun NTP (drift < 5s)"
+T_OK=no
+for _ in $(seq 1 30); do
+    VM_T=$($SSH "date +%s" 2>/dev/null)
+    if [ -n "$VM_T" ] && [ $(( $(date +%s) - VM_T )) -ge -5 ] 2>/dev/null && \
+       [ $(( VM_T - $(date +%s) )) -ge -5 ] 2>/dev/null; then
+        T_OK=yes; break
+    fi
+    sleep 3
+done
+[ "$T_OK" = yes ] && PASSN "clock synced (drift < 5s)" || FAILN "clock synced (drift < 5s)"
+assert "TLS handshake against https://www.aliyun.com (clock sanity)" \
+    $SSH "curl -fsI --max-time 15 https://www.aliyun.com | head -1 | grep -q HTTP"
+
 
 # --- wg pillar: handshake + traffic against the hub ------------------------
 STEP "wireguard handshake check"

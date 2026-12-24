@@ -33,7 +33,7 @@ Web UI 或命令行（`qm`），关键参数：
 | OS Type | Linux 6.x - 2.6 Kernel | |
 | 固件 | **SeaBIOS**（默认） | v1 不支持 UEFI |
 | CPU | **1~2 核, 类型 host** | host 透传 AES-NI/AVX2，WG 吞吐关键 |
-| 内存 | 512 MB | 实际占用 ~50 MB |
+| 内存 | 512 MB | 实际占用 ~50 MB；**最低 256 MB**——低于此 initramfs 解包（~100 MB rootfs）会 kernel panic "deadlocked on memory" |
 | 硬盘 0 | **不需要系统盘** | 整个 OS 在 RAM |
 | 硬盘 1 | 1 GB virtio（同一存储） | 数据盘（配置/日志/密钥） |
 | 网卡 | virtio, 桥接 `vmbr0`（LAN 侧） | |

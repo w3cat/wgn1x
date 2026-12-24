@@ -172,7 +172,9 @@ log "dropbear started (key-only auth)"
 
 # ---- misc services --------------------------------------------------------
 if [ -n "${NTP:-}" ]; then
-    ntpd -n -p "$NTP" >/dev/null 2>&1 &
+    for srv in $NTP; do
+        ntpd -n -p "$srv" >/dev/null 2>&1 &
+    done
     log "ntpd started ($NTP)"
 fi
 crond
