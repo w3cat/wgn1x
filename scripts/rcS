@@ -22,7 +22,9 @@ mount -t tmpfs none /tmp 2>/dev/null
 mkdir -p /var/log /media/data /root/.ssh
 
 # kernel may still need explicit module loading (whitelisted set)
-for m in virtio_pci virtio_blk virtio_scsi virtio_net e1000 e1000e; do
+# wireguard: alpine linux-lts ships it as a module; kernel auto-load does
+# not work here, so wg-quick's `ip link add ... type wireguard` would fail
+for m in virtio_pci virtio_blk virtio_scsi virtio_net e1000 e1000e wireguard; do
     modprobe "$m" 2>/dev/null
 done
 
@@ -127,6 +129,7 @@ fi
 
 # ---- wireguard ------------------------------------------------------------
 if [ -f /etc/wireguard/wg0.conf ]; then
+    chmod 600 /etc/wireguard/wg0.conf 2>/dev/null
     if grep -q CHANGE-ME /etc/wireguard/wg0.conf; then
         log "ERROR: wg0.conf still contains CHANGE-ME placeholders — wg NOT started"
     else
