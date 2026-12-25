@@ -110,7 +110,7 @@ CI 里 38 项断言，wg / nft / sshd 各自有真刀真枪的证明：
 | [docs/pve-setup.md](docs/pve-setup.md) | PVE 部署参数、内存模型、断电演练 |
 | [docs/operations.md](docs/operations.md) | 配置修改全手册：公钥 / wg / nft / 网络 / 灾备 |
 | [docs/probe.md](docs/probe.md) | 按需构建：探测方法、manifest 格式、回退策略 |
-| [wgn1x-design-spec.md](wgn1x-design-spec.md) | 设计规范（三层模型 / boot 链 / fail-safe 哲学） |
+| [docs/design-spec.md](docs/design-spec.md) | 设计规范（三层模型 / boot 链 / fail-safe 哲学） |
 
 ---
 
