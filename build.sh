@@ -125,6 +125,7 @@ cp resources/mkinitfs/features.d/wgn1x.modules \
 
 install -m 755 scripts/rcS             "$ROOTFS/etc/rcS"
 install -m 755 scripts/wgn1x           "$ROOTFS/usr/bin/wgn1x"
+install -m 755 scripts/probe.sh        "$ROOTFS/usr/bin/wgn1x-probe"
 
 # console is the trust boundary: root shell without password (docs/README)
 sed -i 's/^root:[^:]*:/root::/' "$ROOTFS/etc/shadow"
@@ -136,18 +137,32 @@ ln -sf sbin/init "$ROOTFS/init"
 [ -e "$ROOTFS/sbin/modprobe" ] || ln -sf /usr/bin/kmod "$ROOTFS/sbin/modprobe"
 
 # ------------------------------------------------- trim kernel modules -----
+# MODULES_MODE:
+#   full   (default) — whole whitelisted subtrees via mkinitfs; boots anywhere
+#   core             — fixed minimum (virtio/wireguard/netfilter/ext4)
+#   probed           — core + drivers matched from a probe.sh manifest
+#                      (see docs/probe.md and scripts/select-modules.sh)
 KVER="$(ls "$ROOTFS/lib/modules" | head -n1)"
-STEP "trimming kernel modules via mkinitfs ($KVER)"
-if chroot "$ROOTFS" /sbin/mkinitfs -F wgn1x -k -t /tmp -q "$KVER"; then
-    if [ -d "$ROOTFS/tmp/lib/modules" ]; then
-        rm -rf "$ROOTFS/lib/modules"
-        mv "$ROOTFS/tmp/lib/modules" "$ROOTFS/lib/modules"
-        echo "module set trimmed (whitelist + dependency closure)"
+MODULES_MODE="${WGN1X_MODULES_MODE:-full}"
+MODULES_FILE="${WGN1X_MODULES_FILE:-}"
+STEP "trimming kernel modules (mode=$MODULES_MODE, $KVER)"
+
+if [ "$MODULES_MODE" = full ]; then
+    if chroot "$ROOTFS" /sbin/mkinitfs -F wgn1x -k -t /tmp -q "$KVER"; then
+        if [ -d "$ROOTFS/tmp/lib/modules" ]; then
+            rm -rf "$ROOTFS/lib/modules"
+            mv "$ROOTFS/tmp/lib/modules" "$ROOTFS/lib/modules"
+            echo "module set trimmed (whitelist + dependency closure)"
+        else
+            WARN "mkinitfs tmpdir not found, keeping FULL module set"
+        fi
     else
-        WARN "mkinitfs tmpdir not found, keeping FULL module set"
+        WARN "mkinitfs failed, keeping FULL module set"
     fi
 else
-    WARN "mkinitfs failed, keeping FULL module set"
+    # rebuild lib/modules directly; depmod below regenerates the index files
+    bash scripts/select-modules.sh "$ROOTFS/lib/modules/$KVER" \
+        "$MODULES_MODE" ${MODULES_FILE:+"$MODULES_FILE"}
 fi
 
 STEP "stripping + compressing modules"

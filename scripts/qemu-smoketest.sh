@@ -505,7 +505,17 @@ if [ "$L2_UP" = yes ]; then
         && cp -f "$WORK/cli-serial.log" out/cli-serial-restart-context.log 2>/dev/null
     PASSN "LAN L2 path up (appliance->client)"
 else
-    FAILN "LAN L2 path dead (appliance->client)"
+    # the socket fallback is best-effort only: its listen/connect lifecycle
+    # has known silent-drop failure modes (see README "socket netdev"). the
+    # authoritative LAN assertion transport is tap+bridge, used on CI where
+    # /dev/net/tun always exists. don't turn local transport flakiness into
+    # a false ISO regression.
+    if [ "$LAN_TRANSPORT" = socket ]; then
+        echo "  SKIP: LAN L2 path dead over the socket fallback (best-effort transport)"
+        echo "        tap+bridge on CI is the authoritative LAN test"
+    else
+        FAILN "LAN L2 path dead (appliance->client)"
+    fi
     diag_lan
 fi
 

@@ -39,6 +39,15 @@ crond），见 `scripts/qemu-smoketest.sh`。
 CI 拓扑：appliance VM + LAN client VM 通过内核 bridge+tap 互联，WG hub 跑在
 runner 上（QEMU socket netdev 存在"连接静默死亡"黑洞，已弃用）。
 
+### baseline 冻结与按需构建（下一版）
+
+- **baseline**：分支 [`baseline-v0.1.0`](../../tree/baseline-v0.1.0) 冻结了
+  全量驱动构建（本节描述的 98 MB 版本），`build.yml` 行为保持不变
+- **probed**：新 workflow `build-probed.yml`（手动触发）——先在目标环境跑
+  `wgn1x-probe` 收集硬件 manifest，再只构建命中的驱动。实测（virtio VM）：
+  模块 3776→~210，initramfs.xz 76→14 MB，ISO 98→~40 MB，内存下限同比例下降。
+  方法、探测位置选择与回退策略见 [docs/probe.md](docs/probe.md)
+
 ## 镜像尺寸与内存模型
 
 ISO ≈ 98 MB，解包后 rootfs ≈ 106 MB，构成：

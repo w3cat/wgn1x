@@ -1,0 +1,88 @@
+name: build-probed
+
+# Next-generation build: probe the target hardware first, then ship ONLY
+# the drivers it needs (see docs/probe.md). The classic full-driver build
+# (build.yml) is untouched and remains the default release pipeline.
+#
+# Run this from the GitHub "Actions" tab: click build-probed -> Run
+# workflow, paste the manifest produced by wgn1x-probe, and download the
+# resulting ISO from the run's artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest:
+        description: "wgn1x-probe output — paste the full manifest text"
+        required: true
+        type: string
+      version:
+        description: "ISO filename suffix (default: probed-r<run number>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare probe manifest
+        env:
+          MANIFEST: ${{ inputs.manifest }}
+        run: |
+          printf '%s\n' "$MANIFEST" > /tmp/manifest.txt
+          n=$(grep -cEv '^[[:space:]]*(#|$)' /tmp/manifest.txt || true)
+          echo "manifest modalias lines: $n"
+          if [ "$n" -lt 1 ]; then
+            echo "::error::manifest contains no modalias lines - run wgn1x-probe on the target"
+            exit 1
+          fi
+          grep -Ev '^[[:space:]]*(#|$)' /tmp/manifest.txt
+          V="${{ inputs.version }}"
+          echo "VERSION=${V:-probed-r${{ github.run_number }}}" >> "$GITHUB_ENV"
+
+      - name: Install build/test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xorriso grub-pc-bin grub-efi-amd64-bin mtools \
+            kmod e2fsprogs cpio xz-utils \
+            qemu-system-x86 wireguard-tools iproute2 openssh-client iperf3
+
+      - name: Build probed ISO
+        run: |
+          set -o pipefail
+          sudo env WGN1X_MODULES_MODE=probed WGN1X_MODULES_FILE=/tmp/manifest.txt \
+              VERSION="$VERSION" bash build.sh 2>&1 | tee build.log
+
+      - name: Report module selection
+        if: always()
+        run: |
+          grep -E "probe: [0-9]+/[0-9]+|WARN|modules: [0-9]+ ->|initramfs.xz" build.log || true
+          ls -lh out/ 2>/dev/null
+
+      - name: Smoke test (same assertion suite as the release build)
+        run: sudo ./scripts/qemu-smoketest.sh
+
+      - name: Upload probed ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: wgn1x-${{ env.VERSION }}-x86_64
+          path: |
+            out/*.iso
+            out/*.sha256
+          if-no-files-found: error
+
+      - name: Upload smoke test serial logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-serial-logs
+          path: |
+            out/serial.log
+            out/cli-serial.log
+          if-no-files-found: ignore
