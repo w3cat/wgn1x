@@ -1,5 +1,9 @@
 # 按需构建（probed build）：探测硬件 → 只装需要的驱动
 
+两个构建版本的分工：**full 是 engineer tool**——全量驱动、任何虚拟机都能
+引导，用于探测目标环境、现场诊断、为生产 ISO 打底；**probed 是生产镜像**——
+按探测清单只装命中的驱动。`wgn1x-probe` 在两种镜像里都自带。
+
 ## 为什么要做
 
 baseline（`baseline-v0.1.0`）的 ISO ≈ 98 MB，其中**内核模块占 65%**（rootfs
@@ -80,6 +84,11 @@ pci:v00001AF4d*sv*sd*bc*sc*i*
    全文粘贴进 `manifest` 输入框 → 运行
 5. 运行结束后在该 run 的 **Artifacts** 里下载 `wgn1x-probed-<版本>-x86_64.zip`
    （ISO + sha256）
+
+> 推荐**直接用 full ISO 引导临时 VM**：full 定位就是 engineer tool（诊断/
+> 探测/打底），镜像自带 `wgn1x-probe`，登录后一条命令出 manifest。baseline
+> `v0.1.0` 冻结版不带该工具，那种情况用 `git clone` + `sh scripts/probe.sh`
+> 代替。
 
 ### C. PCI 直通物理网卡
 

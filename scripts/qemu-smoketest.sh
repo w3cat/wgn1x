@@ -267,6 +267,13 @@ assert "router tools absent (dnsmasq)" \
     $SSH "! command -v dnsmasq"
 assert "core tools present" \
     $SSH "command -v iperf3 && command -v nft && command -v socat && command -v tcpdump && command -v conntrack && command -v ethtool && command -v wg && test -x /usr/lib/ssh/sftp-server"
+
+# wgn1x-probe ships in EVERY image (full = engineer tool, probed = consumer
+# of its own manifest); CI keeps proving it emits a usable manifest
+PROBE_LINES=$($SSH "wgn1x-probe 2>/dev/null | grep -c '^pci:'" 2>/dev/null || echo 0)
+[ "${PROBE_LINES:-0}" -ge 1 ] \
+    && PASSN "wgn1x-probe emits hardware manifest (${PROBE_LINES:-0} pci lines)" \
+    || FAILN "wgn1x-probe emitted no manifest"
 assert "ip_forward=1" \
     $SSH "test \$(sysctl -n net.ipv4.ip_forward) = 1"
 assert "rp_filter disabled" \

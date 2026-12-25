@@ -39,14 +39,20 @@ crond），见 `scripts/qemu-smoketest.sh`。
 CI 拓扑：appliance VM + LAN client VM 通过内核 bridge+tap 互联，WG hub 跑在
 runner 上（QEMU socket netdev 存在"连接静默死亡"黑洞，已弃用）。
 
-### baseline 冻结与按需构建（下一版）
+### 两个构建版本
+
+| | full（engineer tool） | probed（生产） |
+|---|---|---|
+| 驱动 | 整棵子树白名单，任何 PVE/VMware 都能引导 | core 兜底 + manifest 命中的驱动 |
+| ISO / initramfs | ~98 MB / ~76 MB | ~40 MB / ~14 MB |
+| 定位 | **工程诊断工具**：探测目标硬件（自带 `wgn1x-probe`）、现场排障、给生产 ISO 打底 | 常驻生产环境：只装目标硬件需要的驱动，内存下限更低 |
+| 触发 | `build.yml`（push tag `v*` → Release） | `build-probed.yml`（手动粘贴 manifest → artifact） |
 
 - **baseline**：分支 [`baseline-v0.1.0`](../../tree/baseline-v0.1.0) 冻结了
-  全量驱动构建（本节描述的 98 MB 版本），`build.yml` 行为保持不变
-- **probed**：新 workflow `build-probed.yml`（手动触发）——先在目标环境跑
-  `wgn1x-probe` 收集硬件 manifest，再只构建命中的驱动。实测（virtio VM）：
-  模块 3776→~210，initramfs.xz 76→14 MB，ISO 98→~40 MB，内存下限同比例下降。
-  方法、探测位置选择与回退策略见 [docs/probe.md](docs/probe.md)
+  full 构建的第一个稳定版
+- **probed 实测**（virtio VM）：模块 3776→~210。方法、探测位置选择与回退
+  策略见 [docs/probe.md](docs/probe.md)
+- 两个版本共用同一套 37+ 项断言的冒烟测试，`wgn1x-probe` 在每个镜像里都有
 
 ## 镜像尺寸与内存模型
 
