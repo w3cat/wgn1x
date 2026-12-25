@@ -64,14 +64,22 @@ CI 里 38 项断言，wg / nft / sshd 各自有真刀真枪的证明：
 
 ## 🚀 快速上手（PVE）
 
-1. **下载 ISO**：[Releases](https://github.com/w3cat/wgn1x/releases) 取 `wgn1x-*-x86_64.iso`，上传到 PVE（`local` 存储 → ISO）
+1. **下载 ISO 并注入生产配置**：[Releases](https://github.com/w3cat/wgn1x/releases) 的 ISO 默认**惰性**（无 ssh 公钥、wg fail-closed——公开分发的东西不该能直接接入你的网络）。在任意 Linux 上注入后使用：
+
+   ```sh
+   apt install xorriso cpio xz-utils grub-pc-bin grub-efi-amd64-bin mtools
+   mkdir prod.d
+   cp 我的盒子-wg0.conf prod.d/wg0.conf                    # 真实 wg 配置
+   cat ~/.ssh/id_ed25519.pub > prod.d/authorized_keys      # 你的公钥
+   scripts/inject-iso.sh -i wgn1x-vX.iso -o wgn1x-prod.iso -c prod.d
+   ```
 2. **建 VM**：2 核（`host` 型）· 512 MB · SeaBIOS · 一块 64 MB 数据盘（裸盘即可）· 网卡桥接内网；详细参数与调优见 [docs/pve-setup.md](docs/pve-setup.md)
 3. **首次开机走控制台**（PVE noVNC，root 免密即信任边界）：
 
    ```sh
    wgn1x initdata /dev/vdb                                              # 初始化数据盘
    echo 'ssh-ed25519 AAAA... you@laptop' > /media/data/ssh/authorized_keys
-   vi /etc/wireguard/wg0.conf                                           # 填 VPS hub 的公钥/地址
+   vi /etc/wireguard/wg0.conf                                           # 未注入时在此填 VPS hub 的公钥/地址
    wgn1x reload && wgn1x persist && reboot                              # 之后全程 SSH
    ```
 
@@ -90,7 +98,7 @@ CI 里 38 项断言，wg / nft / sshd 各自有真刀真枪的证明：
 | nft / NAT 规则 | `/etc/nftables.d/rules.nft` | `wgn1x reload && wgn1x persist` |
 | IP / 网关 / DNS / NTP | `/etc/wgn1x/network.conf` | 重启（rcS 启动期读取） |
 | 内核参数 | `/etc/sysctl.d/20-tuning.conf` | `sysctl -p` 即时，重启持久 |
-| **烧进 ISO 的出厂配置** | 仓库 `resources/ssh/authorized_keys`、`resources/wireguard/wg0.conf` 等 | **构建前修改**；出厂打底 → 数据盘覆盖 → `persist` 回写，三层保留修改能力 |
+| **烧进 ISO 的出厂配置** | `scripts/inject-iso.sh`（构建后注入，生产推荐）或仓库 `resources/`（自建时构建前修改） | CI 的 ISO 惰性：无公钥、wg fail-closed；出厂打底 → 数据盘覆盖 → `persist` 回写，三层保留修改能力 |
 
 配置优先级：**数据盘 > ISO 出厂默认**；盘丢了就用出厂默认引导（wg 为 CHANGE-ME 时 fail-closed 不启动）。
 
@@ -102,7 +110,7 @@ CI 里 38 项断言，wg / nft / sshd 各自有真刀真枪的证明：
 
 - 两条流水线：[`build.yml`](.github/workflows/build.yml)（full，push tag 出 Release）/ [`build-probed.yml`](.github/workflows/build-probed.yml)（probed，手动 dispatch）
 - QEMU 拓扑：appliance VM + LAN client VM 经**内核 bridge+tap** 互联，WG hub 跑在 runner 上——弃用 QEMU socket netdev（存在"连接静默死亡"黑洞）
-- 每次构建冒烟 44 断言（含一条**无数据盘 factory 引导**链路），失败自动上传双侧串口日志做尸检
+- 每次构建冒烟 50 断言（含**无数据盘 factory 引导**：惰性、fail-closed；以及 **inject-iso.sh 注入端到端**：注入 → 无盘引导 → 公钥 SSH 登录 → wg 启动），失败自动上传串口日志做尸检
 
 ---
 

@@ -31,26 +31,59 @@ wgn1x 的配置分**三层**：**出厂层**（构建时固化进 ISO，`resourc
 
 开机时 rcS 按固定顺序：挂载数据盘 → 逐目录覆盖 `/etc` → 装公钥 → 配网络 → sysctl → nft → wg → dropbear → NTP/crond。
 
-## 构建前固化：把你的配置烧进 ISO
+## 出厂层：CI 的 ISO 是惰性的，生产前注入
 
-ISO 里固化了一份**出厂默认配置**（factory defaults）。构建前修改仓库里的 `resources/` 文件即可定制，改完正常跑 `bash build.sh`（或 push tag 走 CI）：
+**CI 构建（Release 里的 ISO）默认是惰性的**：仓库不含任何真实凭据——
+`resources/ssh/authorized_keys` 只有示例占位（实际不烧入），`wg0.conf` 保持
+`CHANGE-ME` 占位。所以 Release ISO 直接引导：
+
+- **ssh 进不去**（dropbear 只收密钥，而镜像里没有任何公钥，只剩控制台）
+- **wg 起不来**（rcS 看到 CHANGE-ME 直接 fail-closed 不启动，CI 每次都验证这条）
+
+这正是设计意图：CI 用测试密钥（经数据盘注入，不进仓库）通过全部断言，
+而**任何人都不能拿公开分发的 ISO 直接接入你的网络**。把它变成生产 ISO 有两条路：
+
+### 路 1：构建后注入（推荐，CI ISO 直接可用）
+
+在任意 Linux（PVE 宿主机装好依赖即可）上跑注入工具，产出新的生产 ISO：
+
+```sh
+# 依赖：apt install xorriso cpio xz-utils grub-pc-bin grub-efi-amd64-bin mtools（root 运行）
+mkdir prod.d
+cp 我的盒子-wg0.conf  prod.d/wg0.conf          # 必需，含真实 PrivateKey/PublicKey
+cat ~/.ssh/id_ed25519.pub > prod.d/authorized_keys   # 必需，一行一个公钥
+# 可选：prod.d/network.conf、prod.d/rules.nft
+
+scripts/inject-iso.sh -i wgn1x-vX.iso -o wgn1x-vX-prod.iso -c prod.d
+```
+
+工具做的事：解包 ISO → 解 initramfs → 烧入 `prod.d/`（wg0.conf/公钥/可选网络与
+nft）→ 重打包 → `grub-mkrescue` 出新 ISO + sha256。注入前会校验：拒绝
+CHANGE-ME、拒绝无 Address/PrivateKey/PublicKey 的 wg 配置、拒绝空公钥清单、
+可选的 nft 规则过 `nft -c` 语法闸。**注入后的 ISO 含 wg 私钥，按机密保管**。
+
+### 路 2：构建前固化（自建镜像）
+
+构建前修改仓库 `resources/` 再自己 build（CI 的公开 Release 保持惰性不变）：
 
 | 想固化的内容 | 构建前修改的文件 | 说明 |
 |---|---|---|
-| **sshd 公钥** | `resources/ssh/authorized_keys` | 一行一个公钥，`#` 开头是注释。**仓库里现在是示例占位钥，构建前必须换成你自己的**。文件删除/清空 = 不固化，factory 引导只能走控制台 |
-| **WG 配置** | `resources/wireguard/wg0.conf` | 完整 wg-quick 格式（Address/PrivateKey/Peer/Endpoint/AllowedIPs/PersistentKeepalive）。保持 `CHANGE-ME` 占位 = factory 引导时 wg **fail-closed 不启动**（更安全的分发默认） |
+| **sshd 公钥** | `resources/ssh/authorized_keys` | 一行一个公钥；文件删除/清空 = 不固化 |
+| **WG 配置** | `resources/wireguard/wg0.conf` | 保持 CHANGE-ME = 惰性默认（fail-closed）；填真实密钥 = 全固化（ISO 即通行证） |
 | 网络/NTP | `resources/wgn1x/network.conf` | 同数据盘格式 |
 | nft 规则 | `resources/nftables/rules.nft` | 同数据盘格式 |
 
-三个典型用法：
+### 注入/固化之后的分层不变
 
-1. **只固化公钥**（推荐）：`authorized_keys` 换成你的公钥，wg 保持 `CHANGE-ME`。ISO 可以安全地放到 Release/内网分发，私钥只在数据盘上
-2. **全固化**（专用盒）：公钥 + 真实 wg0.conf 都烧进去。任何位置断电、数据盘丢失，ISO 单独引导即恢复完整服务——**代价是 ISO 内含 wg 私钥，等于网络通行证，绝不能外传**；建议为每台盒子生成独立密钥对，泄露范围可控
-3. **不固化**：删掉 `resources/ssh/authorized_keys`，一切靠数据盘 + 控制台
+数据盘的覆盖关系照旧：**盘里有同名配置就用盘里的**。运行期 `wgn1x persist`
+写盘可覆盖出厂版，恢复出厂只需删数据盘对应目录（或 `wgn1x initdata` 重建）。
+所以注入的配置是**兜底层**，不是锁死——后续改 wg/公钥完全可以 SSH 进去改数据盘。
 
-固化后数据盘的覆盖关系不变：**盘里有同名配置就用盘里的**。所以运行期你仍然可以 `wgn1x persist` 把新配置写盘覆盖出厂版，恢复出厂只需删掉数据盘对应目录（或整盘重建 `wgn1x initdata`）。
-
-> 判断当前引导用的是哪层：串口/`dmesg` 里 `[wgn1x]` 日志。有数据盘时打印 `data disk mounted` + `overlay applied: /etc/...`；无盘时打印 `using factory defaults` + `factory ssh keys: N` / `factory wg0.conf present`。CI 的 factory 引导测试（无数据盘 VM）每次构建都在验证这条路径。
+> 判断当前引导用的是哪层：串口/`dmesg` 里 `[wgn1x]` 日志。有数据盘时打印
+> `data disk mounted` + `overlay applied: /etc/...`；无盘时打印
+> `using factory defaults` + `factory ssh keys: N` / `factory wg0.conf present`。
+> CI 每次构建都在验证：惰性 factory 引导（无盘、无钥、fail-closed）+ **注入端到端**
+> （inject-iso.sh 产出 → 无盘引导 → 注入公钥 SSH 登录成功 → wg 尝试启动）。
 
 ## wgn1x 命令
 
@@ -64,7 +97,7 @@ ISO 里固化了一份**出厂默认配置**（factory defaults）。构建前�
 
 ## SSH 公钥
 
-sshd（dropbear）**只收密钥**，密码认证永久关闭；root 密码为空仅限控制台（VGA/串口 = 信任边界）。公钥有三个来源，按优先级：数据盘 `ssh/authorized_keys` > **ISO 固化公钥**（构建前放 `resources/ssh/authorized_keys`，见上文）> 无（只能控制台）。
+sshd（dropbear）**只收密钥**，密码认证永久关闭；root 密码为空仅限控制台（VGA/串口 = 信任边界）。公钥的来源按优先级：数据盘 `ssh/authorized_keys` > 出厂层固化（构建时 `resources/ssh/authorized_keys` 或构建后 `inject-iso.sh`）> 无（只能控制台）。**Release 下载的 ISO 默认无公钥**，生产前注入（见上文）。
 
 ### 方法 1：SSH 进去后追加（最常用）
 

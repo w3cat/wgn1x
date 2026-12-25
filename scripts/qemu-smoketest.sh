@@ -46,7 +46,8 @@ cleanup() {
     ip tuntap del dev tap0 mode tap 2>/dev/null
     ip link del br-lan 2>/dev/null
     # keep serial logs for CI artifact upload / post-mortem
-    cp -f "$WORK/serial.log" "$WORK/cli-serial.log" "$WORK/factory-serial.log" out/ 2>/dev/null
+    cp -f "$WORK/serial.log" "$WORK/cli-serial.log" "$WORK/factory-serial.log" \
+        "$WORK/inj-serial.log" out/ 2>/dev/null
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -675,6 +676,87 @@ if grep -q CHANGE-ME "$REPO_ROOT/resources/wireguard/wg0.conf" 2>/dev/null; then
         FAILN "fail-closed broken: factory wg started with CHANGE-ME"
 fi
 kill "$FACTORY_PID" 2>/dev/null; wait "$FACTORY_PID" 2>/dev/null; FACTORY_PID=""
+
+# --- production injection: inject-iso.sh + boot the injected ISO -------------
+# CI ISOs ship inert (no ssh keys, wg fail-closed); making one production-
+# ready means baking wg0.conf + authorized_keys into the initramfs.
+STEP "injection: inject-iso.sh bakes prod config into a copy of the ISO"
+PROD="$WORK/prod.d"
+mkdir -p "$PROD"
+if command -v wg >/dev/null 2>&1; then
+    PRIV=$(wg genkey) && PUB=$(printf '%s' "$PRIV" | wg pubkey)
+else
+    PRIV=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
+    PUB=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
+fi
+cat > "$PROD/wg0.conf" <<EOF
+[Interface]
+Address = 10.10.0.2/24
+PrivateKey = $PRIV
+ListenPort = 51820
+
+[Peer]
+PublicKey = $PUB
+Endpoint = 10.10.0.1:51820
+AllowedIPs = 10.10.0.0/24
+PersistentKeepalive = 25
+EOF
+ssh-keygen -t ed25519 -f "$WORK/inj_key" -N '' -q
+cp "$WORK/inj_key.pub" "$PROD/authorized_keys"
+
+if bash "$REPO_ROOT/scripts/inject-iso.sh" -i "$ISO" -o "$WORK/injected.iso" -c "$PROD" \
+        > "$WORK/inject.log" 2>&1; then
+    PASSN "inject-iso.sh produced an injected ISO"
+else
+    FAILN "inject-iso.sh failed"
+    tail -15 "$WORK/inject.log" | sed 's/^/    /'
+fi
+
+STEP "injection: boot the injected ISO with NO data disk"
+if [ -f "$WORK/injected.iso" ]; then
+    qemu-system-x86_64 -m 512 $KVM -nographic \
+        -cdrom "$WORK/injected.iso" -boot d \
+        -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2227-:22 \
+        -device virtio-net-pci,netdev=n0 \
+        > "$WORK/inj-serial.log" 2>&1 &
+    FACTORY_PID=$!
+    DEADLINE=$(( $(date +%s) + 420 ))
+    IUP=no
+    while :; do
+        kill -0 "$FACTORY_PID" 2>/dev/null || break
+        grep -q 'boot complete' "$WORK/inj-serial.log" 2>/dev/null && { IUP=yes; break; }
+        [ "$(date +%s)" -gt "$DEADLINE" ] && break
+        sleep 3
+    done
+    [ "$IUP" = yes ] && PASSN "injected ISO boots without a data disk" || \
+        { FAILN "injected ISO boot failed"; tail -20 "$WORK/inj-serial.log" | sed 's/^/    /'; }
+
+    grep -q 'factory ssh keys: 1' "$WORK/inj-serial.log" 2>/dev/null && \
+        PASSN "injected authorized_keys active in the guest" || \
+        FAILN "injected ssh keys not visible in guest"
+
+    grep -q 'CHANGE-ME placeholders' "$WORK/inj-serial.log" 2>/dev/null && \
+        FAILN "injected wg0.conf wrongly rejected as CHANGE-ME" || \
+        PASSN "injected wg0.conf accepted (not CHANGE-ME)"
+
+    grep -qE 'wireguard up|wg-quick failed' "$WORK/inj-serial.log" 2>/dev/null && \
+        PASSN "wireguard attempted with the injected config" || \
+        FAILN "wireguard not attempted on injected ISO"
+
+    sleep 2
+    SSHINJ="ssh -i $WORK/inj_key -p 2227 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 root@127.0.0.1"
+    LOGIN=no
+    for _ in $(seq 1 15); do
+        $SSHINJ 'true' 2>/dev/null && { LOGIN=yes; break; }
+        sleep 3
+    done
+    [ "$LOGIN" = yes ] && PASSN "ssh login works with the injected key (no data disk)" || \
+        FAILN "ssh login failed on injected ISO"
+    kill "$FACTORY_PID" 2>/dev/null; wait "$FACTORY_PID" 2>/dev/null
+else
+    echo "  SKIP: no injected ISO to boot"
+fi
+FACTORY_PID=""
 
 echo
 echo "===== smoke test: $PASS passed, $FAILURES failed ====="
