@@ -91,6 +91,14 @@ if [ -n "$DEV" ] && mount -t ext4 "$DEV" /media/data 2>/dev/null; then
     fi
 else
     log "WARN: no data disk (label wgdata) after ${DW}s — using factory defaults"
+    # factory defaults were baked into the ISO at build time; report what's usable
+    if [ -f /root/.ssh/authorized_keys ]; then
+        log "factory ssh keys: $(grep -cvE '^\s*(#|$)' /root/.ssh/authorized_keys 2>/dev/null)"
+    else
+        log "factory ssh keys: none — console is the only way in"
+    fi
+    [ -f /etc/wireguard/wg0.conf ] && log "factory wg0.conf present"
+    [ -f /etc/nftables.d/rules.nft ] && log "factory nft rules present"
 fi
 
 # ---- network (must come before everything else that talks) ----------------

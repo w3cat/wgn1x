@@ -120,6 +120,15 @@ cp resources/sysctl/10-forward.conf    "$ROOTFS/etc/sysctl.d/10-forward.conf"
 cp resources/sysctl/20-tuning.conf     "$ROOTFS/etc/sysctl.d/20-tuning.conf"
 cp resources/wgn1x/network.conf        "$ROOTFS/etc/wgn1x/network.conf"
 cp resources/crontabs/root             "$ROOTFS/etc/crontabs/root"
+
+# factory ssh access: bake resources/ssh/authorized_keys into the ISO (optional).
+# Skipped when the file is absent/empty -> factory boots have no key, use console.
+if [ -s resources/ssh/authorized_keys ]; then
+    cp resources/ssh/authorized_keys "$ROOTFS/root/.ssh/authorized_keys"
+    chmod 700 "$ROOTFS/root/.ssh"
+    chmod 600 "$ROOTFS/root/.ssh/authorized_keys"
+    echo "factory ssh authorized_keys baked into ISO ($(grep -cvE '^\s*(#|$)' resources/ssh/authorized_keys) key(s))"
+fi
 cp resources/mkinitfs/features.d/wgn1x.modules \
                                        "$ROOTFS/etc/mkinitfs/features.d/wgn1x.modules"
 

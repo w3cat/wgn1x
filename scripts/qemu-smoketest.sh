@@ -29,13 +29,16 @@ ISO="${ISO:-$(ls out/wgn1x-*-x86_64.iso 2>/dev/null | head -n1)}"
 WORK=$(mktemp -d)
 QEMU_PID=""
 CLI_PID=""
+FACTORY_PID=""
 IPERF_PID=""
 PASS=0
 FAILURES=0
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 cleanup() {
     [ -n "$IPERF_PID" ] && kill "$IPERF_PID" 2>/dev/null
     [ -n "$CLI_PID" ] && kill "$CLI_PID" 2>/dev/null
+    [ -n "$FACTORY_PID" ] && kill "$FACTORY_PID" 2>/dev/null
     [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null
     ip link del wg-hub 2>/dev/null
     ip route del 192.168.100.0/24 dev wg-hub 2>/dev/null
@@ -43,7 +46,7 @@ cleanup() {
     ip tuntap del dev tap0 mode tap 2>/dev/null
     ip link del br-lan 2>/dev/null
     # keep serial logs for CI artifact upload / post-mortem
-    cp -f "$WORK/serial.log" "$WORK/cli-serial.log" out/ 2>/dev/null
+    cp -f "$WORK/serial.log" "$WORK/cli-serial.log" "$WORK/factory-serial.log" out/ 2>/dev/null
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -618,6 +621,60 @@ assert "data disk mounted after reboot" \
 BC=$(grep -c 'boot complete' "$WORK/serial.log" 2>/dev/null)
 [ "$BC" -ge 2 ] 2>/dev/null && PASSN "clean second boot (serial markers)" || \
     FAILN "second boot marker missing"
+
+# --- factory defaults: boot WITHOUT a data disk ------------------------------
+# proves the ISO-baked configuration path: no data disk -> factory keys and
+# factory wg/nft/network configs are what keeps the box reachable.
+STEP "factory boot: no data disk, ISO-baked defaults only"
+qemu-system-x86_64 -m 512 $KVM -nographic \
+    -cdrom "$ISO" -boot d \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2225-:22 \
+    -device virtio-net-pci,netdev=n0 \
+    > "$WORK/factory-serial.log" 2>&1 &
+FACTORY_PID=$!
+
+DEADLINE=$(( $(date +%s) + 420 ))
+FUP=no
+while :; do
+    if ! kill -0 "$FACTORY_PID" 2>/dev/null; then
+        echo "error: factory QEMU exited early"; tail -30 "$WORK/factory-serial.log"
+        break
+    fi
+    grep -q 'boot complete' "$WORK/factory-serial.log" 2>/dev/null && { FUP=yes; break; }
+    [ "$(date +%s)" -gt "$DEADLINE" ] && { FAILN "factory boot timeout"; break; }
+    sleep 3
+done
+[ "$FUP" = yes ] && PASSN "factory boot completes without a data disk" || \
+    FAILN "factory boot failed"
+
+grep -q 'using factory defaults' "$WORK/factory-serial.log" 2>/dev/null && \
+    PASSN "factory path taken (no data disk warning)" || \
+    FAILN "factory path marker missing in serial log"
+
+# baked ssh keys: compare serial log with what the repo resources actually bake
+EK="none"
+[ -f "$REPO_ROOT/resources/ssh/authorized_keys" ] && \
+    EK=$(grep -cvE '^\s*(#|$)' "$REPO_ROOT/resources/ssh/authorized_keys" 2>/dev/null)
+grep -q "factory ssh keys: ${EK}" "$WORK/factory-serial.log" 2>/dev/null && \
+    PASSN "factory authorized_keys baked into ISO ($EK key(s))" || \
+    FAILN "factory ssh key count mismatch (expected $EK)"
+
+grep -q 'factory wg0.conf present' "$WORK/factory-serial.log" 2>/dev/null && \
+    PASSN "factory wg0.conf baked into ISO" || FAILN "factory wg0.conf missing"
+
+# sshd itself must be up in a factory boot (banner via hostfwd, no login needed)
+sleep 2
+B=$(echo | nc -w 3 127.0.0.1 2225 2>/dev/null | head -1)
+case "$B" in SSH-2.0-*) PASSN "sshd answering on a factory boot";; *) FAILN "sshd not answering on factory boot";; esac
+
+# fail-closed: the committed sample wg config has CHANGE-ME placeholders,
+# so a factory boot must NOT bring up wireguard
+if grep -q CHANGE-ME "$REPO_ROOT/resources/wireguard/wg0.conf" 2>/dev/null; then
+    grep -q 'CHANGE-ME placeholders' "$WORK/factory-serial.log" 2>/dev/null && \
+        PASSN "fail-closed: factory wg config with CHANGE-ME is not started" || \
+        FAILN "fail-closed broken: factory wg started with CHANGE-ME"
+fi
+kill "$FACTORY_PID" 2>/dev/null; wait "$FACTORY_PID" 2>/dev/null; FACTORY_PID=""
 
 echo
 echo "===== smoke test: $PASS passed, $FAILURES failed ====="

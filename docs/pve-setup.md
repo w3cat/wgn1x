@@ -205,5 +205,9 @@ qm start 110
 | 升级镜像 | CI 出新 ISO → 替换 ISO 文件 → 重启（配置在数据盘，无感） |
 | 数据盘损坏重建 | `wgn1x initdata /dev/vdb` + 恢复密钥（备份保存在别处） |
 
+> 兜底保障：ISO 里固化了一份出厂配置（构建前通过仓库 `resources/ssh/authorized_keys`、
+> `resources/wireguard/wg0.conf` 定制，见 `docs/operations.md`「构建前固化」）。
+> 即使数据盘彻底丢失，ISO 单独引导仍可用固化的公钥 SSH 进去重建数据盘。
+
 > 重要习惯：凡在 `/etc` 下改过东西，随手 `wgn1x persist`；crond 每 15 分钟
 > 会同步日志，但配置文件没有定时回写（防止半成品配置被固化）。

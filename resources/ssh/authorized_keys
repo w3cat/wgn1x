@@ -1,0 +1,4 @@
+# Example public key baked into the ISO as factory ssh access.
+# REPLACE this file (resources/ssh/authorized_keys) with your own public key(s) BEFORE building.
+# Format: one 'ssh-ed25519 AAAA... comment' line per key. Lines starting with # are ignored.
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHUftmUh3fZd6sU1KDMLraL472ZaDw0XOclnZOF2b4Na wgn1x factory example key - REPLACE before building

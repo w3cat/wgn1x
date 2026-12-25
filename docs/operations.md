@@ -1,6 +1,12 @@
 # 配置与运维手册
 
-wgn1x 的配置分两层：**RAM 生效层**（`/etc`，开机由数据盘覆盖生成）与**持久层**（数据盘 `LABEL=wgdata`，ext4）。改配置的通用节奏：
+wgn1x 的配置分**三层**：**出厂层**（构建时固化进 ISO，`resources/` → 镜像内 `/etc`）、**持久层**（数据盘 `LABEL=wgdata`，ext4）、**RAM 生效层**（`/etc`，开机合成）。开机时的合成规则：
+
+```
+出厂配置打底 → 数据盘逐目录/逐文件覆盖（盘里有就用盘里的）→ wgn1x persist 可随时回写覆盖
+```
+
+即：**先看盘里的，没有（或盘根本不在）就用 ISO 固化的**，且三层都保留修改能力。改配置的通用节奏：
 
 ```
 改 /etc（或直接改数据盘）→ wgn1x reload（热应用）→ wgn1x persist（回写数据盘）
@@ -19,11 +25,32 @@ wgn1x 的配置分两层：**RAM 生效层**（`/etc`，开机由数据盘覆盖
 │   ├── nftables.d/rules.nft        # nft 规则（可整体覆盖出厂版）
 │   ├── sysctl.d/20-tuning.conf     # 内核参数（ip_forward 的 10-forward.conf 是出厂固定项）
 │   └── wgn1x/network.conf          # 网络/NTP 配置
-├── ssh/authorized_keys             # sshd 公钥清单
+├── ssh/authorized_keys             # sshd 公钥清单（没有此文件时回退 ISO 固化公钥）
 └── log/messages.log                # crond 定期 logsync 的系统日志（50 MB 上限）
 ```
 
 开机时 rcS 按固定顺序：挂载数据盘 → 逐目录覆盖 `/etc` → 装公钥 → 配网络 → sysctl → nft → wg → dropbear → NTP/crond。
+
+## 构建前固化：把你的配置烧进 ISO
+
+ISO 里固化了一份**出厂默认配置**（factory defaults）。构建前修改仓库里的 `resources/` 文件即可定制，改完正常跑 `bash build.sh`（或 push tag 走 CI）：
+
+| 想固化的内容 | 构建前修改的文件 | 说明 |
+|---|---|---|
+| **sshd 公钥** | `resources/ssh/authorized_keys` | 一行一个公钥，`#` 开头是注释。**仓库里现在是示例占位钥，构建前必须换成你自己的**。文件删除/清空 = 不固化，factory 引导只能走控制台 |
+| **WG 配置** | `resources/wireguard/wg0.conf` | 完整 wg-quick 格式（Address/PrivateKey/Peer/Endpoint/AllowedIPs/PersistentKeepalive）。保持 `CHANGE-ME` 占位 = factory 引导时 wg **fail-closed 不启动**（更安全的分发默认） |
+| 网络/NTP | `resources/wgn1x/network.conf` | 同数据盘格式 |
+| nft 规则 | `resources/nftables/rules.nft` | 同数据盘格式 |
+
+三个典型用法：
+
+1. **只固化公钥**（推荐）：`authorized_keys` 换成你的公钥，wg 保持 `CHANGE-ME`。ISO 可以安全地放到 Release/内网分发，私钥只在数据盘上
+2. **全固化**（专用盒）：公钥 + 真实 wg0.conf 都烧进去。任何位置断电、数据盘丢失，ISO 单独引导即恢复完整服务——**代价是 ISO 内含 wg 私钥，等于网络通行证，绝不能外传**；建议为每台盒子生成独立密钥对，泄露范围可控
+3. **不固化**：删掉 `resources/ssh/authorized_keys`，一切靠数据盘 + 控制台
+
+固化后数据盘的覆盖关系不变：**盘里有同名配置就用盘里的**。所以运行期你仍然可以 `wgn1x persist` 把新配置写盘覆盖出厂版，恢复出厂只需删掉数据盘对应目录（或整盘重建 `wgn1x initdata`）。
+
+> 判断当前引导用的是哪层：串口/`dmesg` 里 `[wgn1x]` 日志。有数据盘时打印 `data disk mounted` + `overlay applied: /etc/...`；无盘时打印 `using factory defaults` + `factory ssh keys: N` / `factory wg0.conf present`。CI 的 factory 引导测试（无数据盘 VM）每次构建都在验证这条路径。
 
 ## wgn1x 命令
 
@@ -37,7 +64,7 @@ wgn1x 的配置分两层：**RAM 生效层**（`/etc`，开机由数据盘覆盖
 
 ## SSH 公钥
 
-sshd（dropbear）**只收密钥**，密码认证永久关闭；root 密码为空仅限控制台（VGA/串口 = 信任边界）。
+sshd（dropbear）**只收密钥**，密码认证永久关闭；root 密码为空仅限控制台（VGA/串口 = 信任边界）。公钥有三个来源，按优先级：数据盘 `ssh/authorized_keys` > **ISO 固化公钥**（构建前放 `resources/ssh/authorized_keys`，见上文）> 无（只能控制台）。
 
 ### 方法 1：SSH 进去后追加（最常用）
 
